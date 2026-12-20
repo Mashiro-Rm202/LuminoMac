@@ -1,0 +1,1088 @@
+import Foundation
+
+struct MediaPage {
+    let items: [EmbyMediaItem]
+    let totalCount: Int
+    let hasMore: Bool
+    let nextOffset: Int
+    let isLowerBound: Bool
+
+    init(items: [EmbyMediaItem], rawCount: Int, rawTotal: Int?, start: Int, limit: Int) {
+        self.items = items
+        let end = start + rawCount
+        nextOffset = end
+        if let total = rawTotal, total >= end, total > 0 {
+            totalCount = total
+            hasMore = rawCount > 0 && end < total
+            isLowerBound = false
+        } else {
+            totalCount = end
+            hasMore = rawCount > 0 && rawCount >= limit
+            isLowerBound = hasMore
+        }
+    }
+}
+
+enum EmbyImageKind {
+    case primary
+    case backdrop
+    case thumb
+}
+
+struct ExternalSubtitleTrack: Equatable {
+    let title: String
+    let language: String?
+    let url: URL
+    let headers: [String: String]
+    let allowSelfSigned: Bool
+    let fileExtension: String?
+
+    init(
+        title: String,
+        language: String?,
+        url: URL,
+        headers: [String: String],
+        allowSelfSigned: Bool,
+        fileExtension: String? = nil
+    ) {
+        self.title = title
+        self.language = language
+        self.url = url
+        self.headers = headers
+        self.allowSelfSigned = allowSelfSigned
+        self.fileExtension = fileExtension
+    }
+}
+
+struct EmbyPlaybackResolution {
+    let streamURL: URL
+    let headers: [String: String]
+    let allowInsecureTLS: Bool
+    let mediaSourceId: String?
+    let externalSubtitles: [ExternalSubtitleTrack]
+}
+
+enum EmbyClientError: LocalizedError {
+    case invalidURL
+    case unauthorized(String)
+    case httpError(Int, String)
+    case decodingError(String)
+    case mediaSourceUnavailable
+    case noPlayableStream
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidURL: return "服务器地址格式无效"
+        case .unauthorized(let msg): return msg.isEmpty ? "登录凭证已过期或服务器认证失败，请在「媒体源」中重新登录" : "认证失败：\(msg)"
+        case .httpError(let code, let msg): return "服务器返回错误 (\(code))：\(msg)"
+        case .decodingError(let msg): return "响应解析失败：\(msg)"
+        case .mediaSourceUnavailable: return "所选视频版本已不存在或不可用，请返回详情页重新选择版本"
+        case .noPlayableStream: return "未能解析出可播放的视频流"
+        }
+    }
+}
+
+final class EmbyClient {
+    static let shared = EmbyClient()
+
+    private let deviceId: String
+    private let standardSession: URLSession
+
+    init(session: URLSession, deviceId: String) {
+        self.deviceId = deviceId
+        self.standardSession = session
+    }
+
+    private init() {
+        let key = "Lumino.EmbyDeviceId"
+        if let saved = UserDefaults.standard.string(forKey: key), !saved.isEmpty {
+            deviceId = saved
+        } else {
+            let generated = "lumino-mac-\(UUID().uuidString.prefix(12).lowercased())"
+            UserDefaults.standard.set(generated, forKey: key)
+            deviceId = generated
+        }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.httpCookieStorage = nil
+        cfg.urlCredentialStorage = nil
+        cfg.urlCache = nil
+        cfg.timeoutIntervalForRequest = 20
+        cfg.timeoutIntervalForResource = 45
+        standardSession = URLSession(configuration: cfg)
+    }
+
+    static func isSameOrigin(_ a: URL, _ b: URL) -> Bool {
+        guard let schemeA = a.scheme?.lowercased(),
+              let schemeB = b.scheme?.lowercased(),
+              schemeA == schemeB,
+              let hostA = a.host?.lowercased(),
+              let hostB = b.host?.lowercased(),
+              hostA == hostB else {
+            return false
+        }
+        let portA = a.port ?? (schemeA == "https" ? 443 : 80)
+        let portB = b.port ?? (schemeB == "https" ? 443 : 80)
+        return portA == portB
+    }
+
+    /// True only for a standard protocol upgrade (`http://host[:80]` -> `https://host[:443]`) on the exact same host.
+    static func isSameHostHTTPSUpgrade(from source: URL, to target: URL) -> Bool {
+        guard source.scheme?.lowercased() == "http",
+              target.scheme?.lowercased() == "https",
+              let hostA = source.host?.lowercased(),
+              let hostB = target.host?.lowercased(),
+              hostA == hostB else {
+            return false
+        }
+        let portA = source.port ?? 80
+        let portB = target.port ?? 443
+        return portA == 80 && portB == 443
+    }
+
+    static func ensureQueryAPIKey(url: URL, token: String) -> URL {
+        guard !token.isEmpty, var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return url
+        }
+        // Strip redundant default port if present on an absolute same-origin URL
+        if let scheme = comps.scheme?.lowercased(),
+           (scheme == "https" && comps.port == 443) || (scheme == "http" && comps.port == 80) {
+            comps.port = nil
+        }
+        let existing = comps.queryItems ?? []
+        let hasToken = existing.contains {
+            let k = $0.name.lowercased()
+            return (k == "api_key" || k == "x-emby-token") && !($0.value ?? "").isEmpty
+        }
+        if !hasToken {
+            var updated = existing
+            updated.append(URLQueryItem(name: "api_key", value: token))
+            comps.queryItems = updated
+        }
+        return comps.url ?? url
+    }
+
+    static func stripSensitiveQueryParams(from rawURL: String?) -> String? {
+        guard let rawURL, !rawURL.isEmpty, var comps = URLComponents(string: rawURL) else { return nil }
+        let sensitiveKeys: Set<String> = ["api_key", "x-emby-token", "token", "access_token"]
+        if let items = comps.queryItems {
+            let filtered = items.filter { !sensitiveKeys.contains($0.name.lowercased()) }
+            comps.queryItems = filtered.isEmpty ? nil : filtered
+        }
+        return comps.string
+    }
+
+    func imageAuthHeaders(for server: EmbyServer) -> [String: String] {
+        let auth = authHeader(token: server.accessToken)
+        return [
+            "Authorization": auth,
+            "X-Emby-Authorization": auth,
+            "X-Emby-Token": server.accessToken
+        ]
+    }
+
+    private func authHeader(token: String? = nil) -> String {
+        var header = "MediaBrowser Client=\"Lumino\", Device=\"Mac\", DeviceId=\"\(deviceId)\", Version=\"1.0.0\""
+        if let token, !token.isEmpty {
+            header += ", Token=\"\(token)\""
+        }
+        return header
+    }
+
+    private func buildURL(base: String, path: String, query: [URLQueryItem] = []) throws -> URL {
+        let normalizedBase = EmbyServer.normalizeURL(base)
+        let cleanPath = path.hasPrefix("/") ? path : "/\(path)"
+        var combined = normalizedBase + cleanPath
+        if let baseURLObj = URL(string: normalizedBase),
+           !baseURLObj.path.isEmpty,
+           baseURLObj.path != "/",
+           cleanPath.lowercased().hasPrefix(baseURLObj.path.lowercased() + "/") {
+            // Avoid duplicating base path like /emby/emby/videos/...
+            var originComps = URLComponents(url: baseURLObj, resolvingAgainstBaseURL: false)
+            originComps?.path = ""
+            originComps?.query = nil
+            if let origin = originComps?.string {
+                combined = origin + cleanPath
+            }
+        }
+        guard var comps = URLComponents(string: combined) else {
+            throw EmbyClientError.invalidURL
+        }
+        if !query.isEmpty {
+            var existing = comps.queryItems ?? []
+            existing.append(contentsOf: query)
+            comps.queryItems = existing
+        }
+        guard let url = comps.url else { throw EmbyClientError.invalidURL }
+        return url
+    }
+
+    private func requestJSON(
+        base: String,
+        path: String,
+        method: String = "GET",
+        query: [URLQueryItem] = [],
+        body: [String: Any]? = nil,
+        token: String? = nil,
+        allowInsecureTLS: Bool = false
+    ) async throws -> Any {
+        let url = try buildURL(base: base, path: path, query: query)
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        let authValue = authHeader(token: token)
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        // Send standard Authorization header (Jellyfin 12+ compatible) alongside legacy Emby headers
+        req.setValue(authValue, forHTTPHeaderField: "Authorization")
+        req.setValue(authValue, forHTTPHeaderField: "X-Emby-Authorization")
+        req.setValue("Lumino/1.0 (macOS)", forHTTPHeaderField: "User-Agent")
+        if let token, !token.isEmpty {
+            req.setValue(token, forHTTPHeaderField: "X-Emby-Token")
+        }
+        if let body {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        }
+
+        let (data, resp) = try await standardSession.data(for: req, delegate: OriginPolicy(url, allowSelfSigned: allowInsecureTLS))
+        guard let http = resp as? HTTPURLResponse else {
+            throw EmbyClientError.httpError(0, "无效的 HTTP 响应")
+        }
+        if http.statusCode == 401 || http.statusCode == 403 {
+            let text = String(data: data.prefix(180), encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            throw EmbyClientError.unauthorized(text)
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            let text = String(data: data.prefix(240), encoding: .utf8) ?? HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
+            throw EmbyClientError.httpError(http.statusCode, text)
+        }
+        if data.isEmpty {
+            return [:]
+        }
+        return try JSONSerialization.jsonObject(with: data)
+    }
+
+    // MARK: - Auth & Ping
+
+    func authenticate(
+        name: String,
+        baseURL: String,
+        backupURLs: [String] = [],
+        username: String,
+        password: String,
+        allowInsecureTLS: Bool = false
+    ) async throws -> EmbyServer {
+        let normalized = EmbyServer.normalizeURL(baseURL)
+        let json = try await requestJSON(
+            base: normalized,
+            path: "/Users/AuthenticateByName",
+            method: "POST",
+            body: ["Username": username, "Pw": password],
+            token: nil,
+            allowInsecureTLS: allowInsecureTLS
+        )
+        guard let dict = json as? [String: Any],
+              let token = dict["AccessToken"] as? String,
+              let user = dict["User"] as? [String: Any],
+              let userId = user["Id"] as? String else {
+            throw EmbyClientError.decodingError("登录响应中缺少 AccessToken 或 User.Id")
+        }
+
+        let serverId = (dict["ServerId"] as? String) ?? ""
+        var displayName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if displayName.isEmpty {
+            if let pub = try? await requestJSON(base: normalized, path: "/System/Info/Public", allowInsecureTLS: allowInsecureTLS) as? [String: Any],
+               let srvName = pub["ServerName"] as? String, !srvName.isEmpty {
+                displayName = srvName
+            } else {
+                displayName = URL(string: normalized)?.host ?? "Emby 服务器"
+            }
+        }
+
+        return EmbyServer(
+            name: displayName,
+            baseURL: normalized,
+            backupURLs: backupURLs.map { EmbyServer.normalizeURL($0) }.filter { !$0.isEmpty && $0 != normalized },
+            activeURLIndex: 0,
+            username: username,
+            accessToken: token,
+            userId: userId,
+            serverId: serverId,
+            allowInsecureTLS: allowInsecureTLS
+        )
+    }
+
+    func testLatency(baseURL: String, allowInsecureTLS: Bool) async -> Int? {
+        let start = Date()
+        do {
+            _ = try await requestJSON(base: baseURL, path: "/System/Info/Public", allowInsecureTLS: allowInsecureTLS)
+            return Int(Date().timeIntervalSince(start) * 1000)
+        } catch {
+            return nil
+        }
+    }
+
+    // MARK: - Libraries & Browse
+
+    func fetchLibraries(server: EmbyServer) async throws -> [EmbyLibraryViewItem] {
+        let json = try await requestJSON(
+            base: server.activeURL,
+            path: "/Users/\(server.userId)/Views",
+            token: server.accessToken,
+            allowInsecureTLS: server.allowInsecureTLS
+        )
+        guard let dict = json as? [String: Any],
+              let items = dict["Items"] as? [[String: Any]] else {
+            return []
+        }
+        return items.compactMap { row in
+            guard let id = row["Id"] as? String,
+                  let name = row["Name"] as? String else { return nil }
+            let colType = row["CollectionType"] as? String
+            // Filter out non-video libraries like music/books/playlists if needed, keep movies/tvshows/mixed/homevideos
+            if let colType, ["music", "books", "audiobooks", "playlists"].contains(colType.lowercased()) {
+                return nil
+            }
+            return EmbyLibraryViewItem(id: id, name: name, collectionType: colType)
+        }
+    }
+
+    func fetchResumeItems(server: EmbyServer, limit: Int = 16) async throws -> [EmbyMediaItem] {
+        let json = try await requestJSON(
+            base: server.activeURL,
+            path: "/Users/\(server.userId)/Items/Resume",
+            query: [
+                URLQueryItem(name: "Limit", value: "\(limit)"),
+                URLQueryItem(name: "Recursive", value: "true"),
+                URLQueryItem(name: "MediaTypes", value: "Video"),
+                URLQueryItem(name: "Fields", value: "Overview,Genres,MediaSources,ParentId,UserData")
+            ],
+            token: server.accessToken,
+            allowInsecureTLS: server.allowInsecureTLS
+        )
+        return parseItemsArray(from: json, serverId: server.id)
+    }
+
+    func fetchLatestItems(server: EmbyServer, parentId: String, limit: Int = 18) async throws -> [EmbyMediaItem] {
+        let json = try await requestJSON(
+            base: server.activeURL,
+            path: "/Users/\(server.userId)/Items/Latest",
+            query: [
+                URLQueryItem(name: "ParentId", value: parentId),
+                URLQueryItem(name: "Limit", value: "\(limit)"),
+                URLQueryItem(name: "Fields", value: "Overview,Genres,MediaSources,UserData,ProductionYear,PremiereDate,DateCreated,CommunityRating")
+            ],
+            token: server.accessToken,
+            allowInsecureTLS: server.allowInsecureTLS
+        )
+        return parseItemsArray(from: json, serverId: server.id)
+    }
+
+    private func mediaPage(_ json: Any, serverId: UUID, start: Int, limit: Int) throws -> MediaPage {
+        let dict = json as? [String: Any]
+        guard let rows = (dict?["Items"] ?? json) as? [Any] else {
+            throw EmbyClientError.decodingError("缺少媒体列表")
+        }
+        let items = rows.compactMap { $0 as? [String: Any] }.compactMap { parseItem($0, serverId: serverId) }
+        let total = (dict?["TotalRecordCount"] as? NSNumber)?.intValue
+            ?? (dict?["TotalRecordCount"] as? String).flatMap(Int.init)
+        return MediaPage(items: items, rawCount: rows.count, rawTotal: total, start: start, limit: limit)
+    }
+
+    func fetchLibraryItems(
+        server: EmbyServer,
+        parentId: String?,
+        includeItemTypes: String = "Movie,Series",
+        sortBy: String = "DateCreated",
+        sortOrder: String = "Descending",
+        startIndex: Int = 0,
+        limit: Int = 60
+    ) async throws -> MediaPage {
+        var query = [
+            URLQueryItem(name: "Recursive", value: "true"),
+            URLQueryItem(name: "IncludeItemTypes", value: includeItemTypes),
+            URLQueryItem(name: "SortBy", value: sortBy),
+            URLQueryItem(name: "SortOrder", value: sortOrder),
+            URLQueryItem(name: "StartIndex", value: "\(startIndex)"),
+            URLQueryItem(name: "Limit", value: "\(limit)"),
+            URLQueryItem(name: "EnableTotalRecordCount", value: "true"),
+            URLQueryItem(name: "Fields", value: "Overview,Genres,MediaSources,UserData,ProductionYear,PremiereDate,DateCreated,CommunityRating")
+        ]
+        if let parentId, !parentId.isEmpty {
+            query.append(URLQueryItem(name: "ParentId", value: parentId))
+        }
+        let json = try await requestJSON(
+            base: server.activeURL,
+            path: "/Users/\(server.userId)/Items",
+            query: query,
+            token: server.accessToken,
+            allowInsecureTLS: server.allowInsecureTLS
+        )
+        return try mediaPage(json, serverId: server.id, start: startIndex, limit: limit)
+    }
+
+    func searchItems(
+        server: EmbyServer,
+        term: String,
+        parentId: String? = nil,
+        includeItemTypes: String = "Movie,Series",
+        sortBy: String? = nil,
+        sortOrder: String? = nil,
+        startIndex: Int = 0,
+        limit: Int = 60
+    ) async throws -> MediaPage {
+        let trimmed = term.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return MediaPage(items: [], rawCount: 0, rawTotal: 0, start: 0, limit: limit) }
+        var query = [
+            URLQueryItem(name: "Recursive", value: "true"),
+            URLQueryItem(name: "SearchTerm", value: trimmed),
+            URLQueryItem(name: "IncludeItemTypes", value: includeItemTypes),
+            URLQueryItem(name: "StartIndex", value: "\(startIndex)"),
+            URLQueryItem(name: "Limit", value: "\(limit)"),
+            URLQueryItem(name: "EnableTotalRecordCount", value: "true"),
+            URLQueryItem(name: "Fields", value: "Overview,Genres,MediaSources,UserData,ProductionYear,PremiereDate,DateCreated,CommunityRating,OriginalTitle")
+        ]
+        if let parentId, !parentId.isEmpty {
+            query.append(URLQueryItem(name: "ParentId", value: parentId))
+        }
+        if let sortBy, !sortBy.isEmpty {
+            query.append(URLQueryItem(name: "SortBy", value: sortBy))
+            if let sortOrder, !sortOrder.isEmpty {
+                query.append(URLQueryItem(name: "SortOrder", value: sortOrder))
+            }
+        }
+        let json = try await requestJSON(
+            base: server.activeURL,
+            path: "/Users/\(server.userId)/Items",
+            query: query,
+            token: server.accessToken,
+            allowInsecureTLS: server.allowInsecureTLS
+        )
+        return try mediaPage(json, serverId: server.id, start: startIndex, limit: limit)
+    }
+
+    func fetchBoxSetItems(server: EmbyServer, boxSetId: String, limit: Int = 100) async throws -> [EmbyMediaItem] {
+        let json = try await requestJSON(
+            base: server.activeURL,
+            path: "/Users/\(server.userId)/Items",
+            query: [
+                URLQueryItem(name: "ParentId", value: boxSetId),
+                URLQueryItem(name: "SortBy", value: "PremiereDate,ProductionYear,SortName"),
+                URLQueryItem(name: "SortOrder", value: "Ascending"),
+                URLQueryItem(name: "Limit", value: "\(limit)"),
+                URLQueryItem(name: "Fields", value: "Overview,Genres,MediaSources,UserData,ProductionYear,PremiereDate,DateCreated,CommunityRating,OriginalTitle")
+            ],
+            token: server.accessToken,
+            allowInsecureTLS: server.allowInsecureTLS
+        )
+        return parseItemsArray(from: json, serverId: server.id)
+    }
+
+    func fetchFavorites(server: EmbyServer, limit: Int = 80) async throws -> [EmbyMediaItem] {
+        let json = try await requestJSON(
+            base: server.activeURL,
+            path: "/Users/\(server.userId)/Items",
+            query: [
+                URLQueryItem(name: "Recursive", value: "true"),
+                URLQueryItem(name: "Filters", value: "IsFavorite"),
+                URLQueryItem(name: "IncludeItemTypes", value: "Movie,Series,Episode,Video"),
+                URLQueryItem(name: "SortBy", value: "SortName"),
+                URLQueryItem(name: "Limit", value: "\(limit)"),
+                URLQueryItem(name: "Fields", value: "Overview,Genres,MediaSources,UserData,ProductionYear,PremiereDate,DateCreated,CommunityRating")
+            ],
+            token: server.accessToken,
+            allowInsecureTLS: server.allowInsecureTLS
+        )
+        return parseItemsArray(from: json, serverId: server.id)
+    }
+
+    func fetchItemDetail(server: EmbyServer, itemId: String) async throws -> EmbyMediaItem {
+        let json = try await requestJSON(
+            base: server.activeURL,
+            path: "/Users/\(server.userId)/Items/\(itemId)",
+            query: [
+                URLQueryItem(name: "Fields", value: "Overview,Genres,Studios,People,MediaSources,UserData,OriginalTitle,OfficialRating")
+            ],
+            token: server.accessToken,
+            allowInsecureTLS: server.allowInsecureTLS
+        )
+        guard let dict = json as? [String: Any],
+              let item = parseItem(dict, serverId: server.id) else {
+            throw EmbyClientError.decodingError("无法解析影视详情")
+        }
+        return item
+    }
+
+    func fetchSeasons(server: EmbyServer, seriesId: String) async throws -> [EmbyMediaItem] {
+        let json = try await requestJSON(
+            base: server.activeURL,
+            path: "/Shows/\(seriesId)/Seasons",
+            query: [
+                URLQueryItem(name: "UserId", value: server.userId),
+                URLQueryItem(name: "Fields", value: "Overview,UserData")
+            ],
+            token: server.accessToken,
+            allowInsecureTLS: server.allowInsecureTLS
+        )
+        return parseItemsArray(from: json, serverId: server.id)
+    }
+
+    func fetchEpisodes(server: EmbyServer, seriesId: String, seasonId: String) async throws -> [EmbyMediaItem] {
+        let json = try await requestJSON(
+            base: server.activeURL,
+            path: "/Shows/\(seriesId)/Episodes",
+            query: [
+                URLQueryItem(name: "UserId", value: server.userId),
+                URLQueryItem(name: "SeasonId", value: seasonId),
+                URLQueryItem(name: "Fields", value: "Overview,MediaSources,UserData")
+            ],
+            token: server.accessToken,
+            allowInsecureTLS: server.allowInsecureTLS
+        )
+        return parseItemsArray(from: json, serverId: server.id)
+    }
+
+    func fetchNextUp(server: EmbyServer, seriesId: String) async throws -> [EmbyMediaItem] {
+        let json = try await requestJSON(
+            base: server.activeURL,
+            path: "/Shows/NextUp",
+            query: [
+                URLQueryItem(name: "UserId", value: server.userId),
+                URLQueryItem(name: "SeriesId", value: seriesId),
+                URLQueryItem(name: "Fields", value: "Overview,MediaSources,UserData")
+            ],
+            token: server.accessToken,
+            allowInsecureTLS: server.allowInsecureTLS
+        )
+        return parseItemsArray(from: json, serverId: server.id)
+    }
+
+    func fetchSimilar(server: EmbyServer, itemId: String, limit: Int = 12) async throws -> [EmbyMediaItem] {
+        let json = try await requestJSON(
+            base: server.activeURL,
+            path: "/Items/\(itemId)/Similar",
+            query: [
+                URLQueryItem(name: "UserId", value: server.userId),
+                URLQueryItem(name: "Limit", value: "\(limit)"),
+                URLQueryItem(name: "Fields", value: "Overview,UserData,ProductionYear,CommunityRating")
+            ],
+            token: server.accessToken,
+            allowInsecureTLS: server.allowInsecureTLS
+        )
+        return parseItemsArray(from: json, serverId: server.id)
+    }
+
+    // MARK: - Playback Stream & Sync
+
+    static func hasPlaybackInfoError(_ raw: Any?) -> Bool {
+        guard let raw, !(raw is NSNull) else { return false }
+        if let s = raw as? String {
+            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return !trimmed.isEmpty && trimmed != "0" && trimmed != "none"
+        }
+        if let n = raw as? NSNumber {
+            if CFGetTypeID(n) == CFBooleanGetTypeID() {
+                return n.boolValue
+            }
+            return n.intValue != 0
+        }
+        return true
+    }
+
+    static func chooseSource(_ sources: [EmbyMediaSource], preferred: String?) throws -> EmbyMediaSource {
+        let playable = sources.filter {
+            !$0.id.isEmpty && (
+                $0.supportsDirectPlay
+                || $0.supportsDirectStream
+                || !($0.directStreamUrl ?? "").isEmpty
+                || ($0.supportsTranscoding && !($0.transcodingUrl ?? "").isEmpty)
+            )
+        }
+        if let preferred, !preferred.isEmpty {
+            guard let exact = playable.first(where: { $0.id == preferred }) else {
+                throw EmbyClientError.mediaSourceUnavailable
+            }
+            return exact
+        }
+        guard let first = playable.first else { throw EmbyClientError.noPlayableStream }
+        return first
+    }
+
+    func resolvePlayback(
+        server: EmbyServer,
+        item: EmbyMediaItem,
+        preferredMediaSourceId: String? = nil
+    ) async throws -> EmbyPlaybackResolution {
+        if ["Series", "BoxSet", "Season", "Folder"].contains(item.type) {
+            throw EmbyClientError.noPlayableStream
+        }
+
+        // Fetch fresh PlaybackInfo to ensure accurate DirectStreamUrl & MediaSources
+        let sources: [EmbyMediaSource]
+        var playbackQuery = [
+            URLQueryItem(name: "UserId", value: server.userId),
+            URLQueryItem(name: "IsPlayback", value: "true"),
+            URLQueryItem(name: "AutoOpenLiveStream", value: "true")
+        ]
+        if let preferredMediaSourceId, !preferredMediaSourceId.isEmpty {
+            playbackQuery.append(URLQueryItem(name: "MediaSourceId", value: preferredMediaSourceId))
+        }
+
+        do {
+            let rawResp = try await requestJSON(
+                base: server.activeURL,
+                path: "/Items/\(item.id)/PlaybackInfo",
+                method: "POST",
+                query: playbackQuery,
+                body: [
+                    "DeviceProfile": [
+                        "Name": "Lumino macOS (libmpv)",
+                        "MaxStreamingBitrate": 140_000_000,
+                        "MaxStaticBitrate": 140_000_000,
+                        "DirectPlayProfiles": [
+                            [
+                                "Type": "Video",
+                                "Container": "mkv,mp4,m4v,mov,ts,m2ts,webm,avi,flv,wmv,asf,mpg,mpeg,ogv,3gp,iso,strm",
+                                "VideoCodec": "h264,hevc,h265,av1,vp9,vp8,mpeg4,mpeg2video,mpeg1video,vc1,wmv3,prores,mjpeg",
+                                "AudioCodec": "aac,mp3,ac3,eac3,dts,dca,truehd,flac,opus,vorbis,alac,pcm,pcm_s16le,pcm_s24le,pcm_f32le,wmav2,mp2"
+                            ],
+                            [
+                                "Type": "Video"
+                            ],
+                            [
+                                "Type": "Audio"
+                            ]
+                        ],
+                        "SubtitleProfiles": [
+                            ["Format": "srt", "Method": "External"],
+                            ["Format": "ass", "Method": "External"],
+                            ["Format": "ssa", "Method": "External"],
+                            ["Format": "vtt", "Method": "External"],
+                            ["Format": "sub", "Method": "External"],
+                            ["Format": "smi", "Method": "External"],
+                            ["Format": "srt", "Method": "Embed"],
+                            ["Format": "ass", "Method": "Embed"],
+                            ["Format": "ssa", "Method": "Embed"],
+                            ["Format": "vtt", "Method": "Embed"],
+                            ["Format": "pgssub", "Method": "Embed"],
+                            ["Format": "dvdsub", "Method": "Embed"],
+                            ["Format": "dvbsub", "Method": "Embed"]
+                        ]
+                    ]
+                ],
+                token: server.accessToken,
+                allowInsecureTLS: server.allowInsecureTLS
+            )
+            try Task.checkCancellation()
+            guard let info = rawResp as? [String: Any],
+                  !Self.hasPlaybackInfoError(info["ErrorCode"]),
+                  let rawSources = info["MediaSources"] as? [[String: Any]] else {
+                throw EmbyClientError.noPlayableStream
+            }
+            sources = rawSources.compactMap(parseMediaSource)
+        } catch EmbyClientError.httpError(let status, _) where [405, 501].contains(status) {
+            // Older servers explicitly lacking this endpoint only.
+            guard !item.mediaSources.isEmpty else { throw EmbyClientError.noPlayableStream }
+            sources = item.mediaSources
+        } catch URLError.cancelled {
+            throw CancellationError()
+        }
+        try Task.checkCancellation()
+        let selectedSource = try Self.chooseSource(sources, preferred: preferredMediaSourceId)
+
+        let serverOriginURL = URL(string: server.activeURL)
+        var streamURL: URL
+        if let directPath = selectedSource.directStreamUrl, !directPath.isEmpty {
+            if directPath.lowercased().hasPrefix("http://") || directPath.lowercased().hasPrefix("https://"),
+               let direct = URL(string: directPath) {
+                streamURL = direct
+            } else {
+                streamURL = try buildURL(
+                    base: server.activeURL,
+                    path: directPath,
+                    query: []
+                )
+            }
+        } else if !selectedSource.supportsDirectPlay,
+                  !selectedSource.supportsDirectStream,
+                  selectedSource.supportsTranscoding,
+                  let transcodePath = selectedSource.transcodingUrl, !transcodePath.isEmpty {
+            if transcodePath.lowercased().hasPrefix("http://") || transcodePath.lowercased().hasPrefix("https://"),
+               let direct = URL(string: transcodePath) {
+                streamURL = direct
+            } else {
+                streamURL = try buildURL(
+                    base: server.activeURL,
+                    path: transcodePath,
+                    query: []
+                )
+            }
+        } else {
+            var q = [
+                URLQueryItem(name: "Static", value: "true"),
+                URLQueryItem(name: "api_key", value: server.accessToken),
+                URLQueryItem(name: "DeviceId", value: deviceId),
+                URLQueryItem(name: "MediaSourceId", value: selectedSource.id)
+            ]
+            if let container = selectedSource.container, !container.isEmpty {
+                q.append(URLQueryItem(name: "Container", value: container))
+            }
+            streamURL = try buildURL(base: server.activeURL, path: "/Videos/\(item.id)/stream", query: q)
+        }
+
+        let streamIsSameOrigin: Bool = {
+            guard let origin = serverOriginURL else { return false }
+            return Self.isSameOrigin(streamURL, origin)
+        }()
+
+        // Ensure same-origin Emby/Jellyfin stream URLs carry api_key in the query string rather than
+        // Authorization/X-Emby-Token HTTP headers. FFmpeg/libmpv forwards http-header-fields across
+        // cross-origin 302 redirects verbatim, which leaks tokens to third-party CDNs and causes
+        // presigned cloud storage (S3/R2/OSS/OneDrive/115) to reject requests with HTTP 400 Bad Request.
+        if streamIsSameOrigin {
+            streamURL = Self.ensureQueryAPIKey(url: streamURL, token: server.accessToken)
+        }
+
+        var externalSubs: [ExternalSubtitleTrack] = []
+        for stream in selectedSource.mediaStreams where stream.type == "Subtitle" && stream.isExternal {
+            let title = stream.displayTitle ?? stream.title ?? stream.language ?? "外挂字幕 #\(stream.index)"
+            let subURL: URL?
+            if let delivery = stream.deliveryUrl, !delivery.isEmpty {
+                if delivery.lowercased().hasPrefix("http://") || delivery.lowercased().hasPrefix("https://") {
+                    subURL = URL(string: delivery)
+                } else {
+                    subURL = try? buildURL(
+                        base: server.activeURL,
+                        path: delivery,
+                        query: delivery.lowercased().contains("api_key=") ? [] : [URLQueryItem(name: "api_key", value: server.accessToken)]
+                    )
+                }
+            } else {
+                let ext = stream.codec ?? "srt"
+                subURL = try? buildURL(
+                    base: server.activeURL,
+                    path: "/Videos/\(item.id)/\(selectedSource.id)/Subtitles/\(stream.index)/Stream.\(ext)",
+                    query: [URLQueryItem(name: "api_key", value: server.accessToken)]
+                )
+            }
+            if let subURL {
+                let sameOrigin = serverOriginURL.map { Self.isSameOrigin(subURL, $0) } ?? false
+                externalSubs.append(ExternalSubtitleTrack(
+                    title: title,
+                    language: stream.language,
+                    url: subURL,
+                    headers: sameOrigin ? imageAuthHeaders(for: server) : [:],
+                    allowSelfSigned: sameOrigin && server.allowInsecureTLS
+                ))
+            }
+        }
+
+        // Do not attach Authorization/X-Emby-Token headers to libmpv stream requests (auth is carried via
+        // same-origin ?api_key= query param; avoids breaking 302 redirects to S3/OSS/R2/115 with HTTP 400).
+        return EmbyPlaybackResolution(
+            streamURL: streamURL,
+            headers: [:],
+            allowInsecureTLS: server.allowInsecureTLS && streamIsSameOrigin,
+            mediaSourceId: selectedSource.id,
+            externalSubtitles: externalSubs
+        )
+    }
+
+    func reportPlaybackStart(server: EmbyServer, itemId: String, mediaSourceId: String?, positionSeconds: Double) async {
+        var body: [String: Any] = [
+            "ItemId": itemId,
+            "PositionTicks": Int64(positionSeconds * 10_000_000),
+            "CanSeek": true,
+            "IsPaused": false,
+            "PlayMethod": "DirectStream"
+        ]
+        if let mediaSourceId { body["MediaSourceId"] = mediaSourceId }
+        _ = try? await requestJSON(
+            base: server.activeURL,
+            path: "/Sessions/Playing",
+            method: "POST",
+            body: body,
+            token: server.accessToken,
+            allowInsecureTLS: server.allowInsecureTLS
+        )
+    }
+
+    func reportPlaybackProgress(server: EmbyServer, itemId: String, mediaSourceId: String?, positionSeconds: Double, isPaused: Bool) async {
+        var body: [String: Any] = [
+            "ItemId": itemId,
+            "PositionTicks": Int64(positionSeconds * 10_000_000),
+            "CanSeek": true,
+            "IsPaused": isPaused,
+            "PlayMethod": "DirectStream"
+        ]
+        if let mediaSourceId { body["MediaSourceId"] = mediaSourceId }
+        _ = try? await requestJSON(
+            base: server.activeURL,
+            path: "/Sessions/Playing/Progress",
+            method: "POST",
+            body: body,
+            token: server.accessToken,
+            allowInsecureTLS: server.allowInsecureTLS
+        )
+    }
+
+    func reportPlaybackStopped(server: EmbyServer, itemId: String, mediaSourceId: String?, positionSeconds: Double) async {
+        var body: [String: Any] = [
+            "ItemId": itemId,
+            "PositionTicks": Int64(positionSeconds * 10_000_000)
+        ]
+        if let mediaSourceId { body["MediaSourceId"] = mediaSourceId }
+        _ = try? await requestJSON(
+            base: server.activeURL,
+            path: "/Sessions/Playing/Stopped",
+            method: "POST",
+            body: body,
+            token: server.accessToken,
+            allowInsecureTLS: server.allowInsecureTLS
+        )
+    }
+
+    func setFavorite(server: EmbyServer, itemId: String, isFavorite: Bool) async throws {
+        _ = try await requestJSON(
+            base: server.activeURL,
+            path: "/Users/\(server.userId)/FavoriteItems/\(itemId)",
+            method: isFavorite ? "POST" : "DELETE",
+            token: server.accessToken,
+            allowInsecureTLS: server.allowInsecureTLS
+        )
+    }
+
+    func setPlayed(server: EmbyServer, itemId: String, isPlayed: Bool) async throws {
+        _ = try await requestJSON(
+            base: server.activeURL,
+            path: "/Users/\(server.userId)/PlayedItems/\(itemId)",
+            method: isPlayed ? "POST" : "DELETE",
+            token: server.accessToken,
+            allowInsecureTLS: server.allowInsecureTLS
+        )
+    }
+
+    // MARK: - Image URLs
+
+    func imageURL(server: EmbyServer, itemId: String, kind: EmbyImageKind, maxWidth: Int = 520) -> URL? {
+        let keyItem = URLQueryItem(name: "api_key", value: server.accessToken)
+        let path: String
+        switch kind {
+        case .primary, .thumb:
+            path = "/Items/\(itemId)/Images/Primary"
+        case .backdrop:
+            path = "/Items/\(itemId)/Images/Backdrop/0"
+        }
+        return try? buildURL(
+            base: server.activeURL,
+            path: path,
+            query: [
+                URLQueryItem(name: "maxWidth", value: "\(maxWidth)"),
+                URLQueryItem(name: "quality", value: "90"),
+                keyItem
+            ]
+        )
+    }
+
+    func imageURL(server: EmbyServer, item: EmbyMediaItem, kind: EmbyImageKind, maxWidth: Int = 520) -> URL? {
+        let keyItem = URLQueryItem(name: "api_key", value: server.accessToken)
+        switch kind {
+        case .primary:
+            if let tag = item.primaryImageTag {
+                return try? buildURL(
+                    base: server.activeURL,
+                    path: "/Items/\(item.id)/Images/Primary",
+                    query: [
+                        URLQueryItem(name: "maxWidth", value: "\(maxWidth)"),
+                        URLQueryItem(name: "tag", value: tag),
+                        URLQueryItem(name: "quality", value: "90"),
+                        keyItem
+                    ]
+                )
+            }
+            if let seriesId = item.seriesId {
+                return try? buildURL(
+                    base: server.activeURL,
+                    path: "/Items/\(seriesId)/Images/Primary",
+                    query: [
+                        URLQueryItem(name: "maxWidth", value: "\(maxWidth)"),
+                        URLQueryItem(name: "quality", value: "90"),
+                        keyItem
+                    ]
+                )
+            }
+            return nil
+
+        case .backdrop:
+            if let tag = item.backdropImageTag {
+                return try? buildURL(
+                    base: server.activeURL,
+                    path: "/Items/\(item.id)/Images/Backdrop/0",
+                    query: [
+                        URLQueryItem(name: "maxWidth", value: "\(maxWidth)"),
+                        URLQueryItem(name: "tag", value: tag),
+                        URLQueryItem(name: "quality", value: "90"),
+                        keyItem
+                    ]
+                )
+            }
+            if let pid = item.parentBackdropItemId, let tag = item.parentBackdropImageTag {
+                return try? buildURL(
+                    base: server.activeURL,
+                    path: "/Items/\(pid)/Images/Backdrop/0",
+                    query: [
+                        URLQueryItem(name: "maxWidth", value: "\(maxWidth)"),
+                        URLQueryItem(name: "tag", value: tag),
+                        URLQueryItem(name: "quality", value: "90"),
+                        keyItem
+                    ]
+                )
+            }
+            if let seriesId = item.seriesId {
+                return try? buildURL(
+                    base: server.activeURL,
+                    path: "/Items/\(seriesId)/Images/Backdrop/0",
+                    query: [
+                        URLQueryItem(name: "maxWidth", value: "\(maxWidth)"),
+                        URLQueryItem(name: "quality", value: "90"),
+                        keyItem
+                    ]
+                )
+            }
+            return imageURL(server: server, item: item, kind: .primary, maxWidth: maxWidth)
+
+        case .thumb:
+            if let tag = item.primaryImageTag {
+                return try? buildURL(
+                    base: server.activeURL,
+                    path: "/Items/\(item.id)/Images/Primary",
+                    query: [
+                        URLQueryItem(name: "maxWidth", value: "\(maxWidth)"),
+                        URLQueryItem(name: "tag", value: tag),
+                        URLQueryItem(name: "quality", value: "88"),
+                        keyItem
+                    ]
+                )
+            }
+            return imageURL(server: server, item: item, kind: .backdrop, maxWidth: maxWidth)
+        }
+    }
+
+    // MARK: - JSON Parsing
+
+    private func parseItemsArray(from json: Any, serverId: UUID) -> [EmbyMediaItem] {
+        if let arr = json as? [[String: Any]] {
+            return arr.compactMap { parseItem($0, serverId: serverId) }
+        }
+        if let dict = json as? [String: Any], let arr = dict["Items"] as? [[String: Any]] {
+            return arr.compactMap { parseItem($0, serverId: serverId) }
+        }
+        return []
+    }
+
+    private func parseItem(_ dict: [String: Any], serverId: UUID) -> EmbyMediaItem? {
+        guard let id = dict["Id"] as? String,
+              let name = dict["Name"] as? String else {
+            return nil
+        }
+
+        let userData = dict["UserData"] as? [String: Any]
+        let imageTags = dict["ImageTags"] as? [String: Any]
+        let backdropTags = dict["BackdropImageTags"] as? [String]
+        let parentBackdropTags = dict["ParentBackdropImageTags"] as? [String]
+
+        let peopleRaw = dict["People"] as? [[String: Any]] ?? []
+        let people: [EmbyPerson] = peopleRaw.prefix(12).compactMap { p in
+            guard let pname = p["Name"] as? String else { return nil }
+            let pid = (p["Id"] as? String) ?? UUID().uuidString
+            return EmbyPerson(id: pid, name: pname, role: p["Role"] as? String, type: p["Type"] as? String)
+        }
+
+        let studiosRaw = dict["Studios"] as? [[String: Any]] ?? []
+        let studios = studiosRaw.compactMap { $0["Name"] as? String }
+
+        let sourcesRaw = dict["MediaSources"] as? [[String: Any]] ?? []
+        let sources = sourcesRaw.compactMap(parseMediaSource)
+
+        let rating: Double?
+        if let d = dict["CommunityRating"] as? Double {
+            rating = d
+        } else if let n = dict["CommunityRating"] as? NSNumber {
+            rating = n.doubleValue
+        } else {
+            rating = nil
+        }
+
+        let runTimeTicks = (dict["RunTimeTicks"] as? NSNumber)?.int64Value
+        let posTicks = (userData?["PlaybackPositionTicks"] as? NSNumber)?.int64Value ?? 0
+
+        return EmbyMediaItem(
+            id: id,
+            serverId: serverId,
+            name: name,
+            originalTitle: dict["OriginalTitle"] as? String,
+            type: (dict["Type"] as? String) ?? "Video",
+            overview: dict["Overview"] as? String,
+            productionYear: dict["ProductionYear"] as? Int,
+            premiereDate: dict["PremiereDate"] as? String,
+            dateCreated: dict["DateCreated"] as? String,
+            communityRating: rating,
+            officialRating: dict["OfficialRating"] as? String,
+            runTimeTicks: runTimeTicks,
+            genres: (dict["Genres"] as? [String]) ?? [],
+            studios: studios,
+            people: people,
+            seriesId: dict["SeriesId"] as? String,
+            seriesName: dict["SeriesName"] as? String,
+            seasonId: dict["SeasonId"] as? String,
+            seasonName: dict["SeasonName"] as? String,
+            parentIndexNumber: dict["ParentIndexNumber"] as? Int,
+            indexNumber: dict["IndexNumber"] as? Int,
+            playbackPositionTicks: posTicks,
+            isPlayed: (userData?["Played"] as? Bool) ?? false,
+            isFavorite: (userData?["IsFavorite"] as? Bool) ?? false,
+            primaryImageTag: imageTags?["Primary"] as? String,
+            backdropImageTag: backdropTags?.first,
+            parentBackdropItemId: dict["ParentBackdropItemId"] as? String,
+            parentBackdropImageTag: parentBackdropTags?.first,
+            mediaSources: sources,
+            localFilePath: nil
+        )
+    }
+
+    private func parseMediaSource(_ dict: [String: Any]) -> EmbyMediaSource? {
+        guard let id = dict["Id"] as? String else { return nil }
+        let streamsRaw = dict["MediaStreams"] as? [[String: Any]] ?? []
+        let streams: [EmbyMediaStream] = streamsRaw.compactMap { s in
+            guard let index = s["Index"] as? Int,
+                  let type = s["Type"] as? String else { return nil }
+            return EmbyMediaStream(
+                index: index,
+                type: type,
+                codec: s["Codec"] as? String,
+                language: s["Language"] as? String,
+                displayTitle: s["DisplayTitle"] as? String,
+                title: s["Title"] as? String,
+                width: s["Width"] as? Int,
+                height: s["Height"] as? Int,
+                videoRange: (s["VideoRange"] as? String) ?? (s["VideoRangeType"] as? String),
+                isDefault: (s["IsDefault"] as? Bool) ?? false,
+                isExternal: (s["IsExternal"] as? Bool) ?? false,
+                deliveryUrl: s["DeliveryUrl"] as? String
+            )
+        }
+
+        return EmbyMediaSource(
+            id: id,
+            name: dict["Name"] as? String,
+            container: dict["Container"] as? String,
+            size: (dict["Size"] as? NSNumber)?.int64Value,
+            bitrate: (dict["Bitrate"] as? NSNumber)?.intValue,
+            directStreamUrl: dict["DirectStreamUrl"] as? String,
+            transcodingUrl: dict["TranscodingUrl"] as? String,
+            supportsDirectPlay: (dict["SupportsDirectPlay"] as? Bool) ?? true,
+            supportsDirectStream: (dict["SupportsDirectStream"] as? Bool) ?? true,
+            supportsTranscoding: (dict["SupportsTranscoding"] as? Bool) ?? ((dict["TranscodingUrl"] as? String)?.isEmpty == false),
+            mediaStreams: streams
+        )
+    }
+}

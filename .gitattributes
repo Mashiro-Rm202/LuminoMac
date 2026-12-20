@@ -1,0 +1,9 @@
+# Keep upstream texts and shaders byte-for-byte, including original line endings.
+LICENSE -text
+LICENSES/** -text -whitespace
+Resources/Shaders/** -text
+# Historical internal material is omitted by git archive. Use the reviewed
+# source manifest for public releases. This does not remove Git history.
+*_Audit_*.txt export-ignore
+*_Review_*.txt export-ignore
+CHANGELOG.md export-ignore

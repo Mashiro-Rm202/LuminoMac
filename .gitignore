@@ -1,0 +1,48 @@
+# SwiftPM / Xcode build artifacts & caches
+.build/
+.swiftpm/
+DerivedData/
+xcuserdata/
+*.xcuserdatad
+*.xcworkspace/xcuserdata/
+*.xcodeproj/xcuserdata/
+
+# macOS Finder & temp files
+.DS_Store
+._*
+*.swp
+*.swo
+*~
+
+# Generated bundle outputs & logs
+Resources/AppIcon.icns
+*.app/
+*.dmg
+*.log
+
+# Keep local settings, signing material and internal notes out of releases
+.env
+.env.*
+*.p12
+*.p8
+*.pem
+*.key
+*.mobileprovision
+*.provisionprofile
+*.keychain*
+*.cer
+*.pfx
+*.xcarchive/
+*.dSYM/
+*.dylib
+*.xcframework/
+*.a
+*.zip
+__pycache__/
+*.pyc
+store.json*
+cookies*.txt
+*_[Aa]udit_*.txt
+*_[Rr]eview_*.txt
+*.private.*
+Backups/

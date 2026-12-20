@@ -1,0 +1,1059 @@
+import Foundation
+import CryptoKit
+import Compression
+
+final class DanmakuService {
+    static let shared = DanmakuService()
+
+    private let session: URLSession
+    private let wbiLock = NSLock()
+    private var wbiMixinKey: (key: String, fetchedAt: Date)?
+    private let wbiMixinTab = [
+        46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
+        27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13,
+        37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4,
+        22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52
+    ]
+
+    init(session: URLSession) { self.session = session }
+
+    private init() {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 15
+        cfg.timeoutIntervalForResource = 30
+        cfg.httpAdditionalHeaders = [
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15"
+        ]
+        session = URLSession(configuration: cfg)
+    }
+
+    // MARK: - Title cleaning & Season/Episode Extraction (P1-12)
+
+    static func extractSeasonAndEpisode(from raw: String) -> (season: Int?, episode: Int?) {
+        let raw = raw.replacingOccurrences(of: "_", with: " ")
+        let ns = raw as NSString
+        let fullRange = NSRange(location: 0, length: ns.length)
+
+        // Match S02E08 / S2 E8
+        if let re = try? NSRegularExpression(pattern: #"(?i)\bS(\d{1,2})\s*E(\d{1,4})\b"#),
+           let m = re.firstMatch(in: raw, range: fullRange) {
+            let s = Int(ns.substring(with: m.range(at: 1)))
+            let e = Int(ns.substring(with: m.range(at: 2)))
+            return (s, e)
+        }
+
+        var season: Int? = nil
+        var episode: Int? = nil
+
+        if let sRe = try? NSRegularExpression(pattern: #"(?i)(?:第\s*(\d{1,2})\s*季|\bSeason\s*(\d{1,2})\b|\bS(\d{1,2})\b)"#),
+           let sm = sRe.firstMatch(in: raw, range: fullRange) {
+            for idx in 1...3 where sm.range(at: idx).location != NSNotFound {
+                season = Int(ns.substring(with: sm.range(at: idx)))
+                break
+            }
+        }
+
+        if let eRe = try? NSRegularExpression(pattern: #"(?i)(?:第\s*(\d{1,4})\s*[集话話回]|\bEP?(\d{1,4})\b)"#),
+           let em = eRe.firstMatch(in: raw, range: fullRange) {
+            for idx in 1...2 where em.range(at: idx).location != NSNotFound {
+                episode = Int(ns.substring(with: em.range(at: idx)))
+                break
+            }
+        }
+
+        return (season, episode)
+    }
+
+    static func seasonHint(in title: String) -> Int? {
+        if let season = extractSeasonAndEpisode(from: title).season { return season }
+        guard let token = title.range(of: #"第\s*[零〇一二两三四五六七八九十]{1,3}\s*季"#, options: .regularExpression) else { return nil }
+        let digits: [Character: Int] = ["零":0, "〇":0, "一":1, "二":2, "两":2, "三":3, "四":4, "五":5, "六":6, "七":7, "八":8, "九":9]
+        let numeral = title[token].filter { $0 == "十" || digits[$0] != nil }
+        let parts = numeral.split(separator: "十", omittingEmptySubsequences: false)
+        if parts.count == 2 {
+            return (parts[0].first.flatMap { digits[$0] } ?? 1) * 10 + (parts[1].first.flatMap { digits[$0] } ?? 0)
+        }
+        return numeral.first.flatMap { digits[$0] }
+    }
+
+    static func cleanTitleForSearch(_ raw: String) -> String {
+        var s = raw.replacingOccurrences(of: "_", with: " ")
+        // Strip file extension
+        s = s.replacingOccurrences(of: #"\.(mkv|mp4|avi|mov|flv|ts|m2ts|webm|rmvb)$"#, with: "", options: [.regularExpression, .caseInsensitive])
+        // Remove [SubGroup] / 【...】 tags
+        s = s.replacingOccurrences(of: #"\[[^\]]*\]|【[^】]*】"#, with: " ", options: .regularExpression)
+        // Remove S01E02 / EP02 / 第02集 etc.
+        s = s.replacingOccurrences(of: #"(?i)\bS\d{1,2}\s*E\d{1,3}\b"#, with: " ", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"第\s*\d{1,3}\s*[集话話回]"#, with: " ", options: .regularExpression)
+        // Remove resolution / codec tokens
+        s = s.replacingOccurrences(of: #"(?i)\b(2160p|1080p|720p|4k|uhd|hdr10\+?|hdr|dv|dolby|web-?dl|webrip|bluray|bdrip|remux|x264|x265|hevc|h\.?264|h\.?265|av1|aac|flac|dts|10bit|8bit)\b"#, with: " ", options: .regularExpression)
+        // Remove trailing year (2024)
+        s = s.replacingOccurrences(of: #"\(\s*(19|20)\d{2}\s*\)"#, with: " ", options: .regularExpression)
+        // Replace dots and underscores with spaces
+        s = s.replacingOccurrences(of: #"[._]+"#, with: " ", options: .regularExpression)
+        // Collapse spaces
+        s = s.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    // MARK: - High-level search & auto-match (Deterministic scoring + error surfacing — P1-12, P2-06)
+
+    func searchCandidates(
+        keyword: String,
+        seasonNumber: Int? = nil,
+        episodeNumber: Int?,
+        settings: DanmakuSettings
+    ) async -> DanmakuSearchResult {
+        let cleanKeyword = Self.cleanTitleForSearch(keyword)
+        guard !cleanKeyword.isEmpty else { return DanmakuSearchResult(candidates: [], warnings: []) }
+
+        if settings.sourceMode == .dandanplay {
+            let res = await searchDandanplay(keyword: cleanKeyword, episodeNumber: episodeNumber, settings: settings)
+            let ranked = Self.rankCandidates(res.candidates, keyword: cleanKeyword, seasonNumber: seasonNumber, episodeNumber: episodeNumber)
+            return DanmakuSearchResult(candidates: ranked, warnings: res.warning.map { [$0] } ?? [], query: cleanKeyword)
+        }
+
+        // Builtin parallel search (Bilibili + Tencent Video)
+        var results: [DanmakuCandidate] = []
+        var warnings: [String] = []
+        await withTaskGroup(of: (candidates: [DanmakuCandidate], warning: String?).self) { group in
+            if settings.enableBilibili {
+                group.addTask {
+                    await self.searchBilibili(keyword: cleanKeyword, episodeNumber: episodeNumber)
+                }
+            }
+            if settings.enableTencent {
+                group.addTask {
+                    await self.searchTencent(keyword: cleanKeyword, episodeNumber: episodeNumber)
+                }
+            }
+            for await batch in group {
+                results.append(contentsOf: batch.candidates)
+                if let warn = batch.warning {
+                    warnings.append(warn)
+                }
+            }
+        }
+
+        let ranked = Self.rankCandidates(results, keyword: cleanKeyword, seasonNumber: seasonNumber, episodeNumber: episodeNumber)
+        return DanmakuSearchResult(candidates: ranked, warnings: warnings, query: cleanKeyword)
+    }
+
+    private static func rankCandidates(
+        _ candidates: [DanmakuCandidate],
+        keyword: String,
+        seasonNumber: Int?,
+        episodeNumber: Int?
+    ) -> [DanmakuCandidate] {
+        let normKeyword = keyword.lowercased()
+
+        func platformBonus(_ platform: String) -> Int {
+            switch platform {
+            case "bilibili": return 20
+            case "qq": return 10
+            case "dandanplay": return 15
+            default: return 0
+            }
+        }
+
+        func score(_ c: DanmakuCandidate) -> Int {
+            var s = platformBonus(c.platform)
+            let t = c.title.lowercased()
+
+            if t == normKeyword {
+                s += 220
+            } else if t.hasPrefix(normKeyword) {
+                s += 150
+            } else if t.contains(normKeyword) {
+                s += 90
+            }
+
+            if let targetEp = episodeNumber {
+                if c.episodeNumber == targetEp {
+                    s += 1000
+                } else {
+                    s -= 300
+                }
+            } else if c.isSingleEntryMovie {
+                s += 120
+            }
+
+            if let targetSeason = seasonNumber, targetSeason > 1 {
+                let chineseDigits = ["", "一", "二", "三", "四", "五", "六", "七", "八", "九", "十"]
+                let cnSeason = targetSeason < chineseDigits.count ? "第\(chineseDigits[targetSeason])季" : ""
+                let numSeason = "第\(targetSeason)季"
+                let sToken = "season \(targetSeason)"
+                let suffixNum = " \(targetSeason)"
+                if (!cnSeason.isEmpty && t.contains(cnSeason)) || t.contains(numSeason) || t.contains(sToken) || t.hasSuffix(suffixNum) {
+                    s += 160
+                }
+            }
+
+            return s
+        }
+
+        return candidates.sorted { a, b in
+            let sa = score(a)
+            let sb = score(b)
+            if sa != sb { return sa > sb }
+            return a.id < b.id
+        }
+    }
+
+    struct CommentResult {
+        let comments: [DanmakuComment]
+        var totalSegments = 0
+        var loadedSegments = 0
+        var missingSegments = 0
+        var incompleteXML = false
+
+        var pendingSegments: Int { max(0, totalSegments - loadedSegments - missingSegments) }
+        var isPartial: Bool { incompleteXML || missingSegments > 0 || pendingSegments > 0 }
+        var coverageText: String {
+            if incompleteXML { return "XML 不完整" }
+            guard totalSegments > 0 else { return "本次获取" }
+            var parts = ["\(loadedSegments)/\(totalSegments) 段"]
+            if missingSegments > 0 { parts.append("\(missingSegments) 段失败") }
+            if pendingSegments > 0 { parts.append("\(pendingSegments) 段待加载") }
+            return parts.joined(separator: " · ")
+        }
+    }
+
+    static func episodeIndex(_ title: String) -> Int? {
+        extractSeasonAndEpisode(from: title).episode ?? Int(title.trimmingCharacters(in: .whitespaces))
+    }
+
+    func fetchComments(
+        for candidate: DanmakuCandidate, settings: DanmakuSettings, position: Double = 0,
+        onPreview: (@MainActor (CommentResult) -> Void)? = nil
+    ) async throws -> CommentResult {
+        switch candidate.platform {
+        case "bilibili":
+            return try await fetchBilibiliComments(cid: candidate.targetId)
+        case "qq":
+            return try await fetchTencentComments(vid: candidate.targetId, position: position, onPreview: onPreview)
+        case "dandanplay":
+            return CommentResult(comments: try await fetchDandanplayComments(episodeId: candidate.targetId, settings: settings))
+        default:
+            throw URLError(.unsupportedURL)
+        }
+    }
+
+    func loadLocalResult(url: URL) throws -> CommentResult {
+        let data = try Data(contentsOf: url)
+        if url.pathExtension.lowercased() == "json" {
+            return CommentResult(comments: try parseDandanplayCommentsJSON(data: data, source: "local"))
+        }
+        return try parseBilibiliXML(data: data, source: "local")
+    }
+
+    // MARK: - Bilibili Direct URL Parser
+
+    func resolveBilibiliURL(_ rawURL: String) async throws -> (title: String, comments: [DanmakuComment], isPartial: Bool) {
+        // Match BV id
+        if let range = rawURL.range(of: #"BV[0-9A-Za-z]+"#, options: .regularExpression) {
+            let bvid = String(rawURL[range])
+            guard let url = URL(string: "https://api.bilibili.com/x/web-interface/view?bvid=\(bvid)") else {
+                throw URLError(.badURL)
+            }
+            let (data, _) = try await session.data(from: url)
+            if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let d = json["data"] as? [String: Any] {
+                var title = (d["title"] as? String) ?? bvid
+                var cid = d["cid"] as? Int
+                if let page = URLComponents(string: rawURL)?.queryItems?.first(where: { $0.name == "p" }) {
+                    guard let number = Int(page.value ?? ""), number > 0,
+                          let pages = d["pages"] as? [[String: Any]],
+                          let selected = pages.first(where: { $0["page"] as? Int == number }),
+                          let pageCID = selected["cid"] as? Int else {
+                        throw NSError(domain: "DanmakuService", code: 5,
+                                      userInfo: [NSLocalizedDescriptionKey: "B站链接指定的分 P 不存在"])
+                    }
+                    cid = pageCID
+                    title += " · P\(number) " + (selected["part"] as? String ?? "")
+                }
+                if let cid {
+                    let result = try await fetchBilibiliComments(cid: "\(cid)")
+                    return (title, result.comments, result.isPartial)
+                }
+            }
+        }
+
+        // Match ep id
+        if let range = rawURL.range(of: #"ep(\d+)"#, options: .regularExpression) {
+            let epStr = String(rawURL[range]).replacingOccurrences(of: "ep", with: "")
+            guard let url = URL(string: "https://api.bilibili.com/pgc/view/web/season?ep_id=\(epStr)") else {
+                throw URLError(.badURL)
+            }
+            let (data, _) = try await session.data(from: url)
+            if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let result = json["result"] as? [String: Any],
+               let episodes = result["episodes"] as? [[String: Any]] {
+                let targetEp = episodes.first(where: { "\($0["id"] ?? "")" == epStr })
+                if let ep = targetEp, let cid = ep["cid"] as? Int {
+                    let sTitle = (result["title"] as? String) ?? ""
+                    let epTitle = (ep["long_title"] as? String) ?? (ep["title"] as? String) ?? ""
+                    let batch = try await fetchBilibiliComments(cid: "\(cid)")
+                    return ("\(sTitle) \(epTitle)".trimmingCharacters(in: .whitespaces), batch.comments, batch.isPartial)
+                }
+                throw NSError(domain: "DanmakuService", code: 6,
+                              userInfo: [NSLocalizedDescriptionKey: "B站链接指定的剧集不存在"])
+            }
+        }
+
+        throw NSError(domain: "DanmakuService", code: 1, userInfo: [NSLocalizedDescriptionKey: "无法识别该 B站 链接，请粘贴包含 BV 号或 ep 编号的链接"])
+    }
+
+    // MARK: - Bilibili Public Search & XML Danmaku
+
+    private func getWBIMixinKey() async -> String? {
+        if let cached = wbiLock.withLock({ wbiMixinKey }), Date().timeIntervalSince(cached.fetchedAt) < 3600 {
+            return cached.key
+        }
+        guard let url = URL(string: "https://api.bilibili.com/x/web-interface/nav") else { return nil }
+        var req = URLRequest(url: url)
+        req.setValue("https://www.bilibili.com/", forHTTPHeaderField: "Referer")
+        guard let (data, _) = try? await session.data(for: req),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let d = json["data"] as? [String: Any],
+              let wbi = d["wbi_img"] as? [String: Any],
+              let imgURL = wbi["img_url"] as? String,
+              let subURL = wbi["sub_url"] as? String else {
+            return nil
+        }
+        let imgKey = URL(string: imgURL)?.deletingPathExtension().lastPathComponent ?? ""
+        let subKey = URL(string: subURL)?.deletingPathExtension().lastPathComponent ?? ""
+        let raw = Array(imgKey + subKey)
+        guard raw.count >= 64 else { return nil }
+        let mixed = String(wbiMixinTab.prefix(32).map { raw[$0] })
+        wbiLock.withLock {
+            wbiMixinKey = (mixed, Date())
+        }
+        return mixed
+    }
+
+    private func signWBIParams(_ params: [String: String]) async -> [URLQueryItem] {
+        var all = params
+        all["wts"] = "\(Int(Date().timeIntervalSince1970))"
+        let filtered = all.sorted { $0.key < $1.key }.map { key, value -> (String, String) in
+            let cleanVal = value.replacingOccurrences(of: #"[!'()*]"#, with: "", options: .regularExpression)
+            return (key, cleanVal)
+        }
+        var items = filtered.map { URLQueryItem(name: $0.0, value: $0.1) }
+        if let mixinKey = await getWBIMixinKey() {
+            var comps = URLComponents()
+            comps.queryItems = items
+            let queryStr = (comps.percentEncodedQuery ?? "") + mixinKey
+            let digest = Insecure.MD5.hash(data: Data(queryStr.utf8))
+            let sign = digest.map { String(format: "%02x", $0) }.joined()
+            items.append(URLQueryItem(name: "w_rid", value: sign))
+        }
+        return items
+    }
+
+    private func searchBilibili(keyword: String, episodeNumber: Int?) async -> (candidates: [DanmakuCandidate], warning: String?) {
+        var candidates: [DanmakuCandidate] = []
+        var warning: String? = nil
+
+        // 1. Search bangumi & movies (media_bangumi + media_ft)
+        for searchType in ["media_bangumi", "media_ft"] {
+            guard var comps = URLComponents(string: "https://api.bilibili.com/x/web-interface/wbi/search/type") else { continue }
+            comps.queryItems = await signWBIParams([
+                "search_type": searchType,
+                "keyword": keyword,
+                "page": "1"
+            ])
+            guard let url = comps.url else { continue }
+            var req = URLRequest(url: url)
+            req.setValue("https://www.bilibili.com/", forHTTPHeaderField: "Referer")
+            req.setValue("buvid3=LUMINO-\(UUID().uuidString.prefix(8))", forHTTPHeaderField: "Cookie")
+
+            let data: Data
+            let resp: URLResponse
+            do {
+                (data, resp) = try await session.data(for: req)
+            } catch {
+                warning = warning ?? "B站搜索网络异常"
+                continue
+            }
+            if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                warning = warning ?? "B站返回 HTTP \(http.statusCode)"
+                continue
+            }
+            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                warning = warning ?? "B站响应解析失败"
+                continue
+            }
+            if let code = json["code"] as? Int, code != 0 {
+                let msg = (json["message"] as? String) ?? "错误码 \(code)"
+                warning = warning ?? "B站风控/限流（\(msg)）"
+                continue
+            }
+            guard let d = json["data"] as? [String: Any],
+                  let rows = d["result"] as? [[String: Any]] else {
+                continue
+            }
+
+            for row in rows.prefix(4) {
+                guard let seasonIdNum = row["season_id"] as? Int else { continue }
+                let rawTitle = (row["title"] as? String) ?? ""
+                let cleanTitle = stripHTMLTags(rawTitle)
+
+                // Fetch episodes for this season
+                if let eps = await fetchBilibiliSeasonEpisodes(seasonId: seasonIdNum) {
+                    if let targetEp = episodeNumber {
+                        // Prefer exact episode index match
+                        if let matched = eps.first(where: { $0.index == targetEp }) {
+                            candidates.append(DanmakuCandidate(
+                                id: "bili:\(matched.cid)",
+                                platform: "bilibili",
+                                platformLabel: "B站",
+                                title: cleanTitle,
+                                subtitle: "第 \(targetEp) 集 · \(matched.title)",
+                                episodeTitle: matched.title,
+                                episodeNumber: matched.index,
+                                targetId: "\(matched.cid)",
+                                extraId: "\(seasonIdNum)",
+                                isExactEpisodeMatch: true,
+                                isSingleEntryMovie: eps.count == 1
+                            ))
+                            continue
+                        }
+                    }
+                    // Otherwise add first few episodes as manual candidates (marked non-exact when targetEp != nil)
+                    for ep in eps.prefix(episodeNumber == nil ? 3 : 2) {
+                        candidates.append(DanmakuCandidate(
+                            id: "bili:\(ep.cid)",
+                            platform: "bilibili",
+                            platformLabel: "B站",
+                            title: cleanTitle,
+                            subtitle: ep.index.map { "第 \($0) 集 · \(ep.title)" } ?? ep.title,
+                            episodeTitle: ep.title,
+                            episodeNumber: ep.index,
+                            targetId: "\(ep.cid)",
+                            extraId: "\(seasonIdNum)",
+                            isExactEpisodeMatch: episodeNumber == nil && eps.count == 1,
+                            isSingleEntryMovie: eps.count == 1
+                        ))
+                    }
+                }
+            }
+        }
+
+        // 2. Fallback: search regular videos if bangumi returned nothing
+        if candidates.isEmpty {
+            if var comps = URLComponents(string: "https://api.bilibili.com/x/web-interface/wbi/search/type") {
+                comps.queryItems = await signWBIParams([
+                    "search_type": "video",
+                    "keyword": keyword,
+                    "page": "1"
+                ])
+                if let url = comps.url {
+                    var req = URLRequest(url: url)
+                    req.setValue("https://www.bilibili.com/", forHTTPHeaderField: "Referer")
+                    req.setValue("buvid3=LUMINO-\(UUID().uuidString.prefix(8))", forHTTPHeaderField: "Cookie")
+                    if let (data, resp) = try? await session.data(for: req),
+                       (resp as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? true,
+                       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       let d = json["data"] as? [String: Any],
+                       let rows = d["result"] as? [[String: Any]] {
+                        for row in rows.prefix(3) {
+                            guard let bvid = row["bvid"] as? String else { continue }
+                            let title = stripHTMLTags((row["title"] as? String) ?? bvid)
+                            if let cid = await fetchBilibiliVideoCid(bvid: bvid) {
+                                candidates.append(DanmakuCandidate(
+                                    id: "bili:\(cid)",
+                                    platform: "bilibili",
+                                    platformLabel: "B站",
+                                    title: title,
+                                    subtitle: (row["author"] as? String) ?? bvid,
+                                    episodeTitle: nil,
+                                    episodeNumber: nil,
+                                    targetId: "\(cid)",
+                                    extraId: bvid,
+                                    isExactEpisodeMatch: false,
+                                    isSingleEntryMovie: false
+                                ))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        return (candidates, candidates.isEmpty ? warning : nil)
+    }
+
+    private func fetchBilibiliSeasonEpisodes(seasonId: Int) async -> [(index: Int?, title: String, cid: Int)]? {
+        guard let url = URL(string: "https://api.bilibili.com/pgc/view/web/season?season_id=\(seasonId)") else { return nil }
+        var req = URLRequest(url: url)
+        req.setValue("https://www.bilibili.com/", forHTTPHeaderField: "Referer")
+        guard let (data, _) = try? await session.data(for: req),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let result = json["result"] as? [String: Any],
+              let episodes = result["episodes"] as? [[String: Any]] else {
+            return nil
+        }
+        var out: [(Int?, String, Int)] = []
+        for ep in episodes {
+            guard let cid = ep["cid"] as? Int else { continue }
+            let titleStr = (ep["title"] as? String) ?? ""
+            let longTitle = (ep["long_title"] as? String) ?? ""
+            let epNum = Self.episodeIndex(titleStr)
+            let display = longTitle.isEmpty ? "第 \(titleStr) 集" : longTitle
+            out.append((epNum, display, cid))
+        }
+        return out
+    }
+
+    private func fetchBilibiliVideoCid(bvid: String) async -> Int? {
+        guard let url = URL(string: "https://api.bilibili.com/x/web-interface/view?bvid=\(bvid)") else { return nil }
+        guard let (data, _) = try? await session.data(from: url),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let d = json["data"] as? [String: Any] else { return nil }
+        return d["cid"] as? Int
+    }
+
+    private func fetchBilibiliComments(cid: String) async throws -> CommentResult {
+        guard let url = URL(string: "https://comment.bilibili.com/\(cid).xml") else {
+            throw URLError(.badURL)
+        }
+        var req = URLRequest(url: url)
+        req.setValue("https://www.bilibili.com/", forHTTPHeaderField: "Referer")
+        let (data, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            throw NSError(domain: "DanmakuService", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "B站弹幕接口返回 HTTP \(http.statusCode)"])
+        }
+
+        // Check if already plain XML or raw deflate compressed
+        let xmlData: Data
+        if let prefix = String(data: data.prefix(32), encoding: .utf8), prefix.contains("<?xml") || prefix.contains("<i") {
+            xmlData = data
+        } else if let inflated = inflateRawDeflate(data) {
+            xmlData = inflated
+        } else {
+            xmlData = data
+        }
+
+        return try parseBilibiliXML(data: xmlData, source: "bilibili")
+    }
+
+    private func inflateRawDeflate(_ data: Data) -> Data? {
+        guard !data.isEmpty else { return nil }
+        // Try raw deflate first; if wrapped with 2-byte zlib header (0x78 ...), retry skipping 2 bytes
+        if let raw = streamInflate(data) {
+            return raw
+        }
+        if data.count > 2 && data[data.startIndex] == 0x78 {
+            return streamInflate(data.dropFirst(2))
+        }
+        return nil
+    }
+
+    private func streamInflate(_ source: Data) -> Data? {
+        let streamPtr = UnsafeMutablePointer<compression_stream>.allocate(capacity: 1)
+        defer { streamPtr.deallocate() }
+        memset(streamPtr, 0, MemoryLayout<compression_stream>.size)
+
+        let initStatus = compression_stream_init(streamPtr, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB)
+        guard initStatus == COMPRESSION_STATUS_OK else { return nil }
+        defer { compression_stream_destroy(streamPtr) }
+
+        let chunkSize = 65536
+        let dstBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: chunkSize)
+        defer { dstBuffer.deallocate() }
+
+        var output = Data()
+        let ok: Bool = source.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return false }
+            streamPtr.pointee.src_ptr = base
+            streamPtr.pointee.src_size = source.count
+
+            while true {
+                streamPtr.pointee.dst_ptr = dstBuffer
+                streamPtr.pointee.dst_size = chunkSize
+                let status = compression_stream_process(streamPtr, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
+                let produced = chunkSize - streamPtr.pointee.dst_size
+                if produced > 0 {
+                    output.append(dstBuffer, count: produced)
+                }
+                if status == COMPRESSION_STATUS_END {
+                    return true
+                }
+                if status == COMPRESSION_STATUS_ERROR {
+                    return false
+                }
+                if produced == 0 && streamPtr.pointee.src_size == 0 {
+                    return !output.isEmpty
+                }
+            }
+        }
+        return ok && !output.isEmpty ? output : nil
+    }
+
+    // MARK: - Tencent Video Public Search & Segment Danmaku
+
+    private func searchTencent(keyword: String, episodeNumber: Int?) async -> (candidates: [DanmakuCandidate], warning: String?) {
+        guard let url = URL(string: "https://pbaccess.video.qq.com/trpc.videosearch.mobile_search.MultiTerminalSearch/MbSearch?vplatform=2") else {
+            return ([], nil)
+        }
+        let body: [String: Any] = [
+            "version": "25042201",
+            "clientType": 1,
+            "filterValue": "",
+            "uuid": UUID().uuidString,
+            "retry": 0,
+            "query": keyword,
+            "pagenum": 0,
+            "isPrefetch": true,
+            "pagesize": 15,
+            "queryFrom": 0,
+            "searchDatakey": "",
+            "transInfo": "",
+            "isneedQc": true,
+            "preQid": "",
+            "adClientInfo": "",
+            "extraInfo": ["isNewMarkLabel": "1", "multi_terminal_pc": "1"]
+        ]
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("https://v.qq.com", forHTTPHeaderField: "Origin")
+        req.setValue("https://v.qq.com/", forHTTPHeaderField: "Referer")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+
+        let data: Data
+        let resp: URLResponse
+        do {
+            (data, resp) = try await session.data(for: req)
+        } catch {
+            return ([], "腾讯视频搜索网络异常")
+        }
+        if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            return ([], "腾讯视频返回 HTTP \(http.statusCode)")
+        }
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let d = json["data"] as? [String: Any],
+              let normalList = d["normalList"] as? [String: Any],
+              let itemList = normalList["itemList"] as? [[String: Any]] else {
+            return ([], nil)
+        }
+
+        var candidates: [DanmakuCandidate] = []
+        for item in itemList.prefix(5) {
+            guard let doc = item["doc"] as? [String: Any],
+                  let cid = doc["id"] as? String, !cid.isEmpty,
+                  let videoInfo = item["videoInfo"] as? [String: Any] else { continue }
+
+            let title = stripHTMLTags((videoInfo["title"] as? String) ?? "")
+            guard !title.isEmpty else { continue }
+
+            if let eps = await fetchTencentEpisodes(cid: cid) {
+                if let targetEp = episodeNumber, let matched = eps.first(where: { $0.index == targetEp }) {
+                    candidates.append(DanmakuCandidate(
+                        id: "qq:\(matched.vid)",
+                        platform: "qq",
+                        platformLabel: "腾讯视频",
+                        title: title,
+                        subtitle: "第 \(targetEp) 集 · \(matched.title)",
+                        episodeTitle: matched.title,
+                        episodeNumber: matched.index,
+                        targetId: matched.vid,
+                        extraId: cid,
+                        isExactEpisodeMatch: true,
+                        isSingleEntryMovie: eps.count == 1
+                    ))
+                } else if let first = eps.first {
+                    candidates.append(DanmakuCandidate(
+                        id: "qq:\(first.vid)",
+                        platform: "qq",
+                        platformLabel: "腾讯视频",
+                        title: title,
+                        subtitle: first.index.map { "第 \($0) 集 · \(first.title)" } ?? first.title,
+                        episodeTitle: first.title,
+                        episodeNumber: first.index,
+                        targetId: first.vid,
+                        extraId: cid,
+                        isExactEpisodeMatch: episodeNumber == nil && eps.count == 1,
+                        isSingleEntryMovie: eps.count == 1
+                    ))
+                }
+            }
+        }
+        return (candidates, nil)
+    }
+
+    private func fetchTencentEpisodes(cid: String) async -> [(index: Int?, title: String, vid: String)]? {
+        guard let url = URL(string: "https://pbaccess.video.qq.com/trpc.universal_backend_service.page_server_rpc.PageServer/GetPageData?video_appid=3000010&vversion_name=8.2.96&vversion_platform=2") else {
+            return nil
+        }
+        let body: [String: Any] = [
+            "page_params": [
+                "req_from": "web_vsite",
+                "page_id": "vsite_episode_list",
+                "page_type": "detail_operation",
+                "id_type": "1",
+                "page_size": "100",
+                "cid": cid,
+                "vid": "",
+                "lid": "",
+                "page_num": "",
+                "page_context": "",
+                "detail_page_type": "1"
+            ],
+            "has_cache": 1
+        ]
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("https://v.qq.com", forHTTPHeaderField: "Origin")
+        req.setValue("https://v.qq.com/", forHTTPHeaderField: "Referer")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+
+        guard let (data, _) = try? await session.data(for: req),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let d = json["data"] as? [String: Any],
+              let modLists = d["module_list_datas"] as? [[String: Any]] else {
+            return nil
+        }
+
+        var eps: [(Int?, String, String)] = []
+        for modList in modLists {
+            guard let mods = modList["module_datas"] as? [[String: Any]] else { continue }
+            for mod in mods {
+                guard let itemDatas = mod["item_data_lists"] as? [String: Any],
+                      let items = itemDatas["item_datas"] as? [[String: Any]] else { continue }
+                for item in items {
+                    guard let params = item["item_params"] as? [String: Any],
+                          let vid = params["vid"] as? String, !vid.isEmpty else { continue }
+                    // Skip trailers
+                    if (params["is_trailer"] as? String) == "1" { continue }
+                    let rawTitle = (params["title"] as? String) ?? (params["play_title"] as? String) ?? ""
+                    let epNum = Self.episodeIndex(rawTitle)
+                    eps.append((epNum, rawTitle, vid))
+                }
+            }
+        }
+        return eps.isEmpty ? nil : eps
+    }
+
+    private func fetchTencentComments(
+        vid: String, position: Double, onPreview: (@MainActor (CommentResult) -> Void)?
+    ) async throws -> CommentResult {
+        guard let baseURL = URL(string: "https://dm.video.qq.com/barrage/base/\(vid)") else {
+            throw URLError(.badURL)
+        }
+        var req = URLRequest(url: baseURL)
+        req.setValue("https://v.qq.com/", forHTTPHeaderField: "Referer")
+        let (baseData, baseResp) = try await session.data(for: req)
+        if let http = baseResp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            throw NSError(domain: "DanmakuService", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "腾讯弹幕索引返回 HTTP \(http.statusCode)"])
+        }
+        guard let json = try? JSONSerialization.jsonObject(with: baseData) as? [String: Any],
+              let segIndex = json["segment_index"] as? [String: Any] else {
+            throw NSError(domain: "DanmakuService", code: 2, userInfo: [NSLocalizedDescriptionKey: "腾讯弹幕索引格式无效或暂无分段"])
+        }
+
+        // Count malformed entries as failed. Sort once around the current video position (milliseconds).
+        let positionMS = max(0, position) * 1000
+        var segments: [(name: String, start: Double)] = []
+        for (key, value) in segIndex {
+            guard let segment = value as? [String: Any],
+                  let name = (segment["segment_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !name.isEmpty else { continue }
+            let start = Double("\(segment["segment_start"] ?? key)") ?? 0
+            segments.append((name, start.isFinite ? start : 0))
+        }
+        segments.sort { a, b in
+            let aDistance = abs(a.start - positionMS)
+            let bDistance = abs(b.start - positionMS)
+            return aDistance == bDistance ? a.name < b.name : aDistance < bDistance
+        }
+        let total = segIndex.count
+        let concurrency = 8
+        var failed = total - segments.count
+        var loaded = 0
+        var seen = Set<String>()
+        var comments: [DanmakuComment] = []
+
+        func snapshot() -> CommentResult {
+            CommentResult(comments: comments.sorted { $0.time < $1.time }, totalSegments: total,
+                          loadedSegments: loaded, missingSegments: failed)
+        }
+
+        // A sliding window lets one slow segment finish independently. Publish a small
+        // first result and sparse, exponentially spaced updates on long downloads.
+        try await withThrowingTaskGroup(of: [DanmakuComment]?.self) { group in
+            var next = 0
+            var previewAt = concurrency
+            var finished = 0
+            while next < segments.count || !group.isEmpty {
+                try Task.checkCancellation()
+                while next < segments.count && next - finished < concurrency {
+                    let name = segments[next].name
+                    next += 1
+                    group.addTask { try await self.tencentSegment(vid: vid, name: name) }
+                }
+                guard let batch = try await group.next() else { break }
+                finished += 1
+                if let batch {
+                    loaded += 1
+                    for item in batch where seen.insert(item.id).inserted { comments.append(item) }
+                } else {
+                    failed += 1
+                }
+                if let onPreview, finished >= previewAt, finished < segments.count, !comments.isEmpty {
+                    try Task.checkCancellation()
+                    await onPreview(snapshot())
+                    previewAt = max(64, finished * 2)
+                }
+            }
+        }
+        try Task.checkCancellation()
+        if total > 0 && loaded == 0 { throw URLError(.badServerResponse) }
+        return snapshot()
+    }
+
+    private func tencentSegment(vid: String, name: String) async throws -> [DanmakuComment]? {
+        try Task.checkCancellation()
+        guard let url = URL(string: "https://dm.video.qq.com/barrage/segment/\(vid)/\(name)") else { return nil }
+        var req = URLRequest(url: url)
+        req.setValue("https://v.qq.com/", forHTTPHeaderField: "Referer")
+        guard let (data, response) = try? await session.data(for: req),
+              let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let list = json["barrage_list"] as? [[String: Any]] else { return nil }
+        try Task.checkCancellation()
+        return list.enumerated().compactMap { index, row -> DanmakuComment? in
+            guard let text = row["content"] as? String, !text.isEmpty,
+                  let time = Double("\(row["time_offset"] ?? 0)"), time.isFinite else { return nil }
+            let identifier = row["id"].map { "\($0)" } ?? ""
+            let id = identifier.isEmpty || identifier == "<null>" ? "anonymous:\(name):\(index)" : identifier
+            var colorHex: UInt32 = 0xFFFFFF
+            if let styleStr = row["content_style"] as? String,
+               let styleData = styleStr.data(using: .utf8),
+               let styleObj = try? JSONSerialization.jsonObject(with: styleData) as? [String: Any],
+               let hexStr = styleObj["color"] as? String {
+                colorHex = UInt32(hexStr.trimmingCharacters(in: CharacterSet(charactersIn: "#")), radix: 16) ?? colorHex
+            }
+            return DanmakuComment(id: "qq:\(id)", time: time / 1000.0, mode: .scroll, colorHex: colorHex,
+                                  text: text, source: "qq")
+        }
+    }
+
+    // MARK: - Dandanplay Compatible API
+
+    private func normalizedDandanBase(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.isEmpty { s = "https://api.dandanplay.net" }
+        while s.hasSuffix("/") { s.removeLast() }
+        if s.lowercased().hasSuffix("/api/v2") {
+            s = String(s.dropLast(7))
+        }
+        return s
+    }
+
+    private func dandanRequest(url: URL, pathForSignature: String, settings: DanmakuSettings) -> URLRequest {
+        var req = URLRequest(url: url)
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        let appId = settings.appId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let secret = settings.appSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !appId.isEmpty && !secret.isEmpty {
+            let ts = "\(Int(Date().timeIntervalSince1970))"
+            let raw = appId + ts + pathForSignature + secret
+            let hash = SHA256.hash(data: Data(raw.utf8))
+            let sig = Data(hash).base64EncodedString()
+            req.setValue(appId, forHTTPHeaderField: "X-AppId")
+            req.setValue(ts, forHTTPHeaderField: "X-Timestamp")
+            req.setValue(sig, forHTTPHeaderField: "X-Signature")
+        }
+        return req
+    }
+
+    private func searchDandanplay(keyword: String, episodeNumber: Int?, settings: DanmakuSettings) async -> (candidates: [DanmakuCandidate], warning: String?) {
+        let base = normalizedDandanBase(settings.customApiURL)
+        let path = "/api/v2/search/episodes"
+        guard var comps = URLComponents(string: base + path) else { return ([], "弹弹play 接口地址无效") }
+        var q = [URLQueryItem(name: "anime", value: keyword)]
+        if let episodeNumber {
+            q.append(URLQueryItem(name: "episode", value: "\(episodeNumber)"))
+        }
+        comps.queryItems = q
+        guard let url = comps.url else { return ([], "弹弹play 查询地址无效") }
+
+        let req = dandanRequest(url: url, pathForSignature: path, settings: settings)
+        let data: Data
+        let resp: URLResponse
+        do {
+            (data, resp) = try await session.data(for: req)
+        } catch {
+            return ([], "弹弹play 网络请求失败：\(error.localizedDescription)")
+        }
+        if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            return ([], "弹弹play 返回 HTTP \(http.statusCode)")
+        }
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return ([], "弹弹play 响应不是有效 JSON")
+        }
+        if let success = json["success"] as? Bool, !success {
+            let msg = (json["errorMessage"] as? String) ?? "认证或接口错误"
+            return ([], "弹弹play：\(msg)")
+        }
+        guard let animes = json["animes"] as? [[String: Any]] else {
+            return ([], nil)
+        }
+
+        var out: [DanmakuCandidate] = []
+        for anime in animes.prefix(6) {
+            let animeTitle = (anime["animeTitle"] as? String) ?? ""
+            let episodes = (anime["episodes"] as? [[String: Any]]) ?? []
+            for ep in episodes.prefix(4) {
+                let epId = "\(ep["episodeId"] ?? "")"
+                guard !epId.isEmpty else { continue }
+                let epTitle = (ep["episodeTitle"] as? String) ?? ""
+                let parsedEp = Self.episodeIndex(epTitle)
+                out.append(DanmakuCandidate(
+                    id: "ddp:\(epId)",
+                    platform: "dandanplay",
+                    platformLabel: "弹弹play",
+                    title: animeTitle,
+                    subtitle: epTitle,
+                    episodeTitle: epTitle,
+                    episodeNumber: parsedEp,
+                    targetId: epId,
+                    extraId: nil,
+                    isExactEpisodeMatch: episodeNumber != nil && parsedEp == episodeNumber,
+                    isSingleEntryMovie: episodes.count == 1
+                ))
+            }
+        }
+        return (out, nil)
+    }
+
+    private func fetchDandanplayComments(episodeId: String, settings: DanmakuSettings) async throws -> [DanmakuComment] {
+        let base = normalizedDandanBase(settings.customApiURL)
+        let path = "/api/v2/comment/\(episodeId)"
+        guard let url = URL(string: base + path + "?withRelated=true&chConvert=1") else {
+            throw URLError(.badURL)
+        }
+        let req = dandanRequest(url: url, pathForSignature: path, settings: settings)
+        let (data, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            throw NSError(domain: "DanmakuService", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "弹弹play 返回 HTTP \(http.statusCode)"])
+        }
+        return try parseDandanplayCommentsJSON(data: data, source: "dandanplay")
+    }
+
+    // MARK: - Parsers
+
+    func parseBilibiliXML(data: Data, source: String) throws -> CommentResult {
+        let parser = BilibiliXMLParser(source: source)
+        let xml = XMLParser(data: data)
+        xml.delegate = parser
+        let ok = xml.parse() && xml.parserError == nil && parser.closedRoot
+        try Task.checkCancellation()
+        if !ok && parser.comments.isEmpty {
+            let reason = xml.parserError?.localizedDescription ?? "XML 格式无效"
+            throw NSError(domain: "DanmakuService", code: 3, userInfo: [NSLocalizedDescriptionKey: "弹幕 XML 解析失败：\(reason)"])
+        }
+        return CommentResult(comments: parser.comments.sorted { $0.time < $1.time }, incompleteXML: !ok)
+    }
+
+    private func parseDandanplayCommentsJSON(data: Data, source: String) throws -> [DanmakuComment] {
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let list = json["comments"] as? [[String: Any]] else {
+            throw NSError(domain: "DanmakuService", code: 4, userInfo: [NSLocalizedDescriptionKey: "弹幕 JSON 缺少 comments 字段"])
+        }
+        var out: [DanmakuComment] = []
+        for (idx, row) in list.enumerated() {
+            guard let pStr = row["p"] as? String,
+                  let text = row["m"] as? String, !text.isEmpty else { continue }
+            let parts = pStr.split(separator: ",")
+            guard parts.count >= 3,
+                  let time = Double(parts[0]), time.isFinite else { continue }
+            let rawMode = Int(parts[1]) ?? 1
+            let mode: DanmakuMode = rawMode == 4 ? .bottom : (rawMode == 5 ? .top : .scroll)
+            let color = UInt32(parts[2]) ?? 0xFFFFFF
+            let cid = "\(row["cid"] ?? idx)"
+            out.append(DanmakuComment(id: "\(source):\(cid):\(idx)", time: time, mode: mode, colorHex: color, text: text, source: source))
+        }
+        return out.sorted { $0.time < $1.time }
+    }
+
+    private func stripHTMLTags(_ s: String) -> String {
+        s.replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+private final class BilibiliXMLParser: NSObject, XMLParserDelegate {
+    let source: String
+    var comments: [DanmakuComment] = []
+
+    private var depth = 0
+    private(set) var closedRoot = false
+    private var currentP: String?
+    private var currentText: String = ""
+    private var counter: Int = 0
+
+    init(source: String) {
+        self.source = source
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        didStartElement elementName: String,
+        namespaceURI: String?,
+        qualifiedName qName: String?,
+        attributes attributeDict: [String: String] = [:]
+    ) {
+        if Task.isCancelled { parser.abortParsing(); return }
+        depth += 1
+        if elementName == "d" {
+            currentP = attributeDict["p"]
+            currentText = ""
+        }
+    }
+
+    func parser(_ parser: XMLParser, foundCharacters string: String) {
+        if currentP != nil {
+            currentText += string
+        }
+    }
+
+    func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
+        depth -= 1
+        if depth == 0 { closedRoot = true }
+        guard elementName == "d", let p = currentP else { return }
+        defer {
+            currentP = nil
+            currentText = ""
+        }
+        let text = currentText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        let parts = p.split(separator: ",")
+        guard parts.count >= 4, let time = Double(parts[0]), time.isFinite else { return }
+        let rawMode = Int(parts[1]) ?? 1
+        let mode: DanmakuMode
+        switch rawMode {
+        case 4: mode = .bottom
+        case 5: mode = .top
+        default: mode = .scroll
+        }
+        let color = UInt32(parts[3]) ?? 0xFFFFFF
+        counter += 1
+        comments.append(DanmakuComment(
+            id: "\(source):\(counter)",
+            time: time,
+            mode: mode,
+            colorHex: color,
+            text: text,
+            source: source
+        ))
+    }
+}
