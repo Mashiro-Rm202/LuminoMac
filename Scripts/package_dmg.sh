@@ -31,9 +31,6 @@ while [[ $# -gt 0 ]]; do
 done
 
 DIST_DIR="${1:-$PROJECT_DIR/..}"
-VERSION="1.0.0"
-DMG_NAME="Lumino-${VERSION}-arm64.dmg"
-DMG_OUTPUT="${DIST_DIR}/${DMG_NAME}"
 CODESIGN_ID="${CODESIGN_IDENTITY:--}"
 NOTARY_PROF="${NOTARY_PROFILE:-}"
 
@@ -57,6 +54,9 @@ CODESIGN_IDENTITY="$CODESIGN_ID" "$PROJECT_DIR/Scripts/bundle_app.sh" "${BUNDLE_
 echo "==> 2. Preparing DMG contents (Lumino.app + Applications shortcut + Install Guide)..."
 ln -s /Applications "${STAGE_DIR}/Applications"
 
+VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$STAGE_APP/Contents/Info.plist")"
+DMG_NAME="Lumino-${VERSION}-arm64.dmg"
+DMG_OUTPUT="${DIST_DIR}/${DMG_NAME}"
 MIN_OS="$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$STAGE_APP/Contents/Info.plist")"
 OS_REQ_LINE="- macOS $MIN_OS 及以上版本"
 

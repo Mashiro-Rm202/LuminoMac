@@ -184,7 +184,7 @@ final class EmbyClient {
     }
 
     private func authHeader(token: String? = nil) -> String {
-        var header = "MediaBrowser Client=\"Lumino\", Device=\"Mac\", DeviceId=\"\(deviceId)\", Version=\"1.0.0\""
+        var header = "MediaBrowser Client=\"Lumino\", Device=\"Mac\", DeviceId=\"\(deviceId)\", Version=\"\(LuminoVersion.current)\""
         if let token, !token.isEmpty {
             header += ", Token=\"\(token)\""
         }

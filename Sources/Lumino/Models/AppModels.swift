@@ -812,6 +812,14 @@ struct PlaybackRequest: Identifiable, Equatable {
 ///    (0 when completed or restarted, overriding stale snapshot metadata from when the list loaded)
 /// 3. Server-reported progress on `item` (preserves newer cross-device progress on fresh launch)
 /// 4. Local watch history fallback when the server reported no progress
+enum LuminoVersion {
+    static let fallback = "1.5.0"
+    static var current: String {
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)
+            .flatMap { $0.isEmpty ? nil : $0 } ?? fallback
+    }
+}
+
 enum EmbyResumePolicy {
     static func sessionKey(serverId: UUID, itemId: String) -> String {
         "\(serverId.uuidString):\(itemId)"

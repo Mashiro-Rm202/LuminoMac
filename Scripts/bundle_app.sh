@@ -137,9 +137,9 @@ cat > "$STAGING_APP/Contents/Info.plist" << 'EOF'
     <key>CFBundleIdentifier</key>
     <string>com.lumino.mac</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>15</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>1.5.0</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleExecutable</key>

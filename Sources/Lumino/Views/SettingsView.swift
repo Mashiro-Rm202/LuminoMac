@@ -508,7 +508,7 @@ struct SettingsView: View {
 
                     HStack {
                         VStack(alignment: .leading, spacing: 3) {
-                            Text("Lumino for macOS · v1.0.0 (Apple Silicon)")
+                            Text("Lumino for macOS · v\(LuminoVersion.current) (Apple Silicon)")
                                 .font(.system(size: 13.5, weight: .semibold))
                             Text("基于 SwiftUI + libmpv (Metal / libplacebo / libdovi) + VideoToolbox + Anime4K v4 构建")
                                 .font(.system(size: 12))
