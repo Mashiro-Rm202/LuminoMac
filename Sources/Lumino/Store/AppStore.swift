@@ -811,26 +811,14 @@ final class AppStore: ObservableObject {
             guard stillCurrent() else { return }
 
             // Unified resume clamping: completed (>=96% or last 15s) starts from 0 (P2-04)
-            let rawStart: Double
-            if let override = startAtOverride {
-                rawStart = max(0, override)
-            } else if playable.progressFraction > 0.01 {
-                rawStart = playable.playbackPositionSeconds
-            } else {
-                let hid = "emby:\(targetServer.id.uuidString):\(playable.id)"
-                if let localHist = history.first(where: { $0.id == hid }), !localHist.isCompleted, localHist.progress > 0.01 {
-                    rawStart = localHist.positionSeconds
-                } else {
-                    rawStart = 0
-                }
-            }
-
-            let startPos: Double
-            if WatchHistoryEntry.completed(position: rawStart, duration: playable.durationSeconds) {
-                startPos = 0
-            } else {
-                startPos = rawStart
-            }
+            let hid = "emby:\(targetServer.id.uuidString):\(playable.id)"
+            let localHist = history.first(where: { $0.id == hid })
+            let startPos = EmbyResumePolicy.effectiveStartPosition(
+                explicitStart: startAtOverride,
+                sessionConfirmedPosition: nil,
+                item: playable,
+                localHistoryEntry: localHist
+            )
 
             let idx: Int
             if let foundIdx = activePlaylist.firstIndex(where: { $0.id == playable.id }) {
@@ -840,7 +828,6 @@ final class AppStore: ObservableObject {
                 idx = 0
             }
 
-            let matchedSource = playable.mediaSources.first(where: { $0.id == playbackInfo.mediaSourceId }) ?? playable.mediaSources.first
             activePlayback = PlaybackRequest(
                 title: playable.displayTitle,
                 seriesTitle: playable.seriesName ?? (playable.type == "Movie" ? playable.name : nil),
@@ -850,7 +837,7 @@ final class AppStore: ObservableObject {
                 headers: playbackInfo.headers,
                 httpProxy: embyInitialHTTPProxy(for: playbackInfo.streamURL),
                 hasFallenBackToProxy: false,
-                expectedBitrateBps: matchedSource?.bitrate,
+                expectedBitrateBps: EmbyClient.resolvedBitrate(resolution: playbackInfo, item: playable),
                 allowInsecureTLS: playbackInfo.allowInsecureTLS,
                 startPosition: startPos,
                 durationHint: playable.durationSeconds,
@@ -859,6 +846,7 @@ final class AppStore: ObservableObject {
                 server: targetServer,
                 embyItem: playable,
                 mediaSourceId: playbackInfo.mediaSourceId,
+                isTranscoding: playbackInfo.isTranscoding,
                 externalSubtitles: playbackInfo.externalSubtitles,
                 playlist: activePlaylist,
                 currentIndex: idx

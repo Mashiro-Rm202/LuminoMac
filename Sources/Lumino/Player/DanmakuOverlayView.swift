@@ -790,11 +790,16 @@ struct DanmakuOverlayView: View {
         filterTask?.cancel()
         layoutTask?.cancel()
         snapshotLayout()
-        filteredStage = []
-        prepared = .empty
-        preparedVersion &+= 1
         let raw = comments
-        guard !raw.isEmpty else { return }
+        guard !raw.isEmpty else {
+            filteredStage = []
+            prepared = .empty
+            preparedVersion &+= 1
+            return
+        }
+        // Keep the existing prepared layout on screen while filtering/laying out non-empty
+        // updates (e.g. progressive segmented batches or blacklist edits) so danmaku never
+        // flashes blank mid-playback.
         let keywords = settings.keywordBlacklist
         let patterns = settings.regexBlacklist
         filterTask = Task { @MainActor in
@@ -806,6 +811,11 @@ struct DanmakuOverlayView: View {
             let result = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
             guard !Task.isCancelled, version == filterVersion else { return }
             filteredStage = result
+            if result.isEmpty {
+                prepared = .empty
+                preparedVersion &+= 1
+                return
+            }
             enqueueLayout(debounceMs: 0)
         }
     }
@@ -821,7 +831,11 @@ struct DanmakuOverlayView: View {
         let version = layoutVersion
         let source = filterVersion
         let filtered = filteredStage
-        guard !filtered.isEmpty else { return }
+        guard !filtered.isEmpty else {
+            prepared = .empty
+            preparedVersion &+= 1
+            return
+        }
         let size = canvasSize
         let style = layoutSettings
         layoutTask = Task { @MainActor in

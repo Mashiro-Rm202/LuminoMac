@@ -59,6 +59,8 @@ struct EmbyPlaybackResolution {
     let headers: [String: String]
     let allowInsecureTLS: Bool
     let mediaSourceId: String?
+    let selectedSource: EmbyMediaSource
+    let isTranscoding: Bool
     let externalSubtitles: [ExternalSubtitleTrack]
 }
 
@@ -224,10 +226,12 @@ final class EmbyClient {
         query: [URLQueryItem] = [],
         body: [String: Any]? = nil,
         token: String? = nil,
-        allowInsecureTLS: Bool = false
+        allowInsecureTLS: Bool = false,
+        timeout: TimeInterval? = nil
     ) async throws -> Any {
         let url = try buildURL(base: base, path: path, query: query)
         var req = URLRequest(url: url)
+        if let timeout { req.timeoutInterval = timeout }
         req.httpMethod = method
         let authValue = authHeader(token: token)
         req.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -495,7 +499,7 @@ final class EmbyClient {
         return parseItemsArray(from: json, serverId: server.id)
     }
 
-    func fetchItemDetail(server: EmbyServer, itemId: String) async throws -> EmbyMediaItem {
+    func fetchItemDetail(server: EmbyServer, itemId: String, timeout: TimeInterval? = nil) async throws -> EmbyMediaItem {
         let json = try await requestJSON(
             base: server.activeURL,
             path: "/Users/\(server.userId)/Items/\(itemId)",
@@ -503,7 +507,8 @@ final class EmbyClient {
                 URLQueryItem(name: "Fields", value: "Overview,Genres,Studios,People,MediaSources,UserData,OriginalTitle,OfficialRating")
             ],
             token: server.accessToken,
-            allowInsecureTLS: server.allowInsecureTLS
+            allowInsecureTLS: server.allowInsecureTLS,
+            timeout: timeout
         )
         guard let dict = json as? [String: Any],
               let item = parseItem(dict, serverId: server.id) else {
@@ -526,17 +531,108 @@ final class EmbyClient {
         return parseItemsArray(from: json, serverId: server.id)
     }
 
-    func fetchEpisodes(server: EmbyServer, seriesId: String, seasonId: String) async throws -> [EmbyMediaItem] {
+    func playbackEpisodes(server: EmbyServer, item: EmbyMediaItem) async throws -> [EmbyMediaItem] {
+        try await withThrowingTaskGroup(of: [EmbyMediaItem].self) { group in
+            group.addTask { try await self.loadSiblings(server: server, item: item) }
+            group.addTask {
+                try await Task.sleep(for: .seconds(13))
+                throw URLError(.timedOut)
+            }
+            defer { group.cancelAll() }
+            guard let result = try await group.next() else { throw CancellationError() }
+            return result
+        }
+    }
+
+    private func loadSiblings(server: EmbyServer, item: EmbyMediaItem) async throws -> [EmbyMediaItem] {
+        var series = item.seriesId.flatMap { $0.isEmpty ? nil : $0 }
+        var season = item.seasonId.flatMap { $0.isEmpty ? nil : $0 }
+        var fetchedDetail = false
+        if series == nil && season == nil {
+            let detail = try await fetchItemDetail(server: server, itemId: item.id, timeout: 4)
+            series = detail.seriesId.flatMap { $0.isEmpty ? nil : $0 }
+            season = detail.seasonId.flatMap { $0.isEmpty ? nil : $0 }
+            fetchedDetail = true
+        }
+        try Task.checkCancellation()
+        func siblings(_ list: [EmbyMediaItem]) -> [EmbyMediaItem] {
+            guard let current = list.first(where: { $0.id == item.id }) else { return [] }
+            var seen = Set<String>()
+            return list.filter { ep in
+                guard ep.type == "Episode", seen.insert(ep.id).inserted else { return false }
+                if let id = current.seasonId, let other = ep.seasonId { return id == other }
+                if let number = current.parentIndexNumber ?? item.parentIndexNumber,
+                   let other = ep.parentIndexNumber { return number == other }
+                return true
+            }
+        }
+
+        var primary = [EmbyMediaItem]()
+        var primaryError: Error?
+        if let series, !series.isEmpty {
+            do {
+                primary = siblings(try await fetchEpisodes(server: server, seriesId: series,
+                                                           seasonId: season, lightweight: true))
+                if primary.count > 1 { return primary }
+            } catch EmbyClientError.unauthorized(let message) {
+                throw EmbyClientError.unauthorized(message)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                try Task.checkCancellation()
+                primaryError = error
+            }
+        }
+        try Task.checkCancellation()
+        // If we only had SeriesId (missing SeasonId) and the full-series list failed/timed out
+        // or was incomplete, look up the item's SeasonId within the remaining budget so we can
+        // query just the single season folder.
+        if season == nil && !fetchedDetail {
+            do {
+                let detail = try await fetchItemDetail(server: server, itemId: item.id, timeout: 4)
+                season = detail.seasonId.flatMap { $0.isEmpty ? nil : $0 }
+                fetchedDetail = true
+            } catch EmbyClientError.unauthorized(let message) {
+                throw EmbyClientError.unauthorized(message)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                try Task.checkCancellation()
+                if let primaryError { throw primaryError }
+            }
+        }
+        try Task.checkCancellation()
+        // An episode may only carry SeasonId. Some servers expose the full
+        // list via the parent folder but omit it on Shows/{id}/Episodes.
+        if let season, !season.isEmpty {
+            PlaybackLogger.shared.record(level: "info", category: "episodes", message: "trying season folder")
+            let json = try await requestJSON(
+                base: server.activeURL, path: "/Users/\(server.userId)/Items",
+                query: [
+                    URLQueryItem(name: "ParentId", value: season),
+                    URLQueryItem(name: "IncludeItemTypes", value: "Episode"),
+                    URLQueryItem(name: "SortBy", value: "ParentIndexNumber,IndexNumber,SortName"),
+                    URLQueryItem(name: "SortOrder", value: "Ascending"),
+                    URLQueryItem(name: "Fields", value: "UserData")
+                ], token: server.accessToken, allowInsecureTLS: server.allowInsecureTLS, timeout: 5)
+            let alternate = siblings(parseItemsArray(from: json, serverId: server.id))
+            if !alternate.isEmpty { return alternate }
+        }
+        if let primaryError, primary.isEmpty { throw primaryError }
+        guard !primary.isEmpty else { throw EmbyClientError.decodingError("列表中未找到当前集") }
+        return primary
+    }
+
+    func fetchEpisodes(server: EmbyServer, seriesId: String, seasonId: String?, lightweight: Bool = false) async throws -> [EmbyMediaItem] {
         let json = try await requestJSON(
             base: server.activeURL,
             path: "/Shows/\(seriesId)/Episodes",
             query: [
                 URLQueryItem(name: "UserId", value: server.userId),
-                URLQueryItem(name: "SeasonId", value: seasonId),
-                URLQueryItem(name: "Fields", value: "Overview,MediaSources,UserData")
-            ],
+                URLQueryItem(name: "Fields", value: lightweight ? "UserData" : "Overview,MediaSources,UserData")
+            ] + (seasonId.flatMap { $0.isEmpty ? nil : [URLQueryItem(name: "SeasonId", value: $0)] } ?? []),
             token: server.accessToken,
-            allowInsecureTLS: server.allowInsecureTLS
+            allowInsecureTLS: server.allowInsecureTLS, timeout: lightweight ? 6 : nil
         )
         return parseItemsArray(from: json, serverId: server.id)
     }
@@ -588,6 +684,45 @@ final class EmbyClient {
         return true
     }
 
+    /// Prefer the freshly resolved PlaybackInfo source bitrate; only fall back to the
+    /// matching `MediaSourceId` entry on `item` (never an unrelated version's bitrate).
+    static func resolvedBitrate(resolution: EmbyPlaybackResolution, item: EmbyMediaItem) -> Int? {
+        if let br = resolution.selectedSource.bitrate, br > 0 { return br }
+        if let id = resolution.mediaSourceId, !id.isEmpty,
+           let matched = item.mediaSources.first(where: { $0.id == id }),
+           let br = matched.bitrate, br > 0 {
+            return br
+        }
+        return nil
+    }
+
+    /// Infer the actual server-delivered subtitle format (checking the delivery URL first in case
+    /// the server transcodes e.g. `subrip` -> `.vtt` or `.srt`, then falling back to stream codec).
+    static func subtitleFileExtension(deliveryURL: URL, codec: String?) -> String? {
+        let known: Set<String> = ["srt", "vtt", "ass", "ssa", "sub", "sup", "idx", "smi"]
+        func normalize(_ raw: String?) -> String? {
+            guard let raw else { return nil }
+            let token = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !token.isEmpty else { return nil }
+            switch token {
+            case "subrip": return "srt"
+            case "webvtt": return "vtt"
+            case "sami": return "smi"
+            case "pgssub", "hdmv_pgs_subtitle": return "sup"
+            default: return known.contains(token) ? token : nil
+            }
+        }
+        if let pathExt = normalize(deliveryURL.pathExtension) { return pathExt }
+        if let queryFmt = URLComponents(url: deliveryURL, resolvingAgainstBaseURL: false)?
+            .queryItems?
+            .first(where: { $0.name.lowercased() == "fmt" })?
+            .value,
+           let fmtExt = normalize(queryFmt) {
+            return fmtExt
+        }
+        return normalize(codec)
+    }
+
     static func chooseSource(_ sources: [EmbyMediaSource], preferred: String?) throws -> EmbyMediaSource {
         let playable = sources.filter {
             !$0.id.isEmpty && (
@@ -610,7 +745,8 @@ final class EmbyClient {
     func resolvePlayback(
         server: EmbyServer,
         item: EmbyMediaItem,
-        preferredMediaSourceId: String? = nil
+        preferredMediaSourceId: String? = nil,
+        preview: Bool = false
     ) async throws -> EmbyPlaybackResolution {
         if ["Series", "BoxSet", "Season", "Folder"].contains(item.type) {
             throw EmbyClientError.noPlayableStream
@@ -620,8 +756,8 @@ final class EmbyClient {
         let sources: [EmbyMediaSource]
         var playbackQuery = [
             URLQueryItem(name: "UserId", value: server.userId),
-            URLQueryItem(name: "IsPlayback", value: "true"),
-            URLQueryItem(name: "AutoOpenLiveStream", value: "true")
+            URLQueryItem(name: "IsPlayback", value: preview ? "false" : "true"),
+            URLQueryItem(name: "AutoOpenLiveStream", value: preview ? "false" : "true")
         ]
         if let preferredMediaSourceId, !preferredMediaSourceId.isEmpty {
             playbackQuery.append(URLQueryItem(name: "MediaSourceId", value: preferredMediaSourceId))
@@ -691,6 +827,7 @@ final class EmbyClient {
 
         let serverOriginURL = URL(string: server.activeURL)
         var streamURL: URL
+        var isTranscoding = false
         if let directPath = selectedSource.directStreamUrl, !directPath.isEmpty {
             if directPath.lowercased().hasPrefix("http://") || directPath.lowercased().hasPrefix("https://"),
                let direct = URL(string: directPath) {
@@ -706,6 +843,7 @@ final class EmbyClient {
                   !selectedSource.supportsDirectStream,
                   selectedSource.supportsTranscoding,
                   let transcodePath = selectedSource.transcodingUrl, !transcodePath.isEmpty {
+            isTranscoding = true
             if transcodePath.lowercased().hasPrefix("http://") || transcodePath.lowercased().hasPrefix("https://"),
                let direct = URL(string: transcodePath) {
                 streamURL = direct
@@ -771,7 +909,8 @@ final class EmbyClient {
                     language: stream.language,
                     url: subURL,
                     headers: sameOrigin ? imageAuthHeaders(for: server) : [:],
-                    allowSelfSigned: sameOrigin && server.allowInsecureTLS
+                    allowSelfSigned: sameOrigin && server.allowInsecureTLS,
+                    fileExtension: Self.subtitleFileExtension(deliveryURL: subURL, codec: stream.codec)
                 ))
             }
         }
@@ -783,6 +922,8 @@ final class EmbyClient {
             headers: [:],
             allowInsecureTLS: server.allowInsecureTLS && streamIsSameOrigin,
             mediaSourceId: selectedSource.id,
+            selectedSource: selectedSource,
+            isTranscoding: isTranscoding,
             externalSubtitles: externalSubs
         )
     }

@@ -15,6 +15,11 @@ private final class MockHTTP: URLProtocol {
             Thread.sleep(forTimeInterval: 0.06)
             imageData = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
             body = ""
+        case "/Users/u/Items/e1":
+            body = #"{"Id":"e1","Name":"one","Type":"Episode","SeriesId":"series","ParentIndexNumber":1}"#
+        case "/Shows/series/Episodes":
+            precondition(url.query?.contains("SeasonId") != true)
+            body = #"{"Items":[{"Id":"e1","Name":"one","Type":"Episode","ParentIndexNumber":1},{"Id":"e2","Name":"two","Type":"Episode","ParentIndexNumber":1},{"Id":"e2","Name":"two","Type":"Episode","ParentIndexNumber":1},{"Id":"e3","Name":"three","Type":"Episode","ParentIndexNumber":2}]}"#
         case "/Users/u/Views":
             body = #"{"Items":[{"Id":"lib","Name":"Movie"}]}"#
         case "/Users/u/Items/Latest":
@@ -135,6 +140,22 @@ struct Regression {
         precondition(EmbyServer.normalizeURL("http://nas.local:80/") == "http://nas.local")
         precondition(EmbyServer.normalizeURL("https://emby.test:8920/") == "https://emby.test:8920")
         let port443Server = EmbyServer(name: "media-demo", baseURL: "https://media.test:443", username: "demo", accessToken: "fake", userId: "u")
+        var prefs = try JSONDecoder().decode(AppPreferences.self, from: Data(#"{"defaultSpeed":1.25}"#.utf8))
+        precondition(!prefs.prefetchNextEpisode && !prefs.speedShortcuts && prefs.previousSpeed == 1.25)
+        prefs.selectSpeed(prefs.defaultSpeed + 0.1)
+        prefs.selectSpeed(1)
+        prefs.speedShortcuts = true
+        prefs.prefetchNextEpisode = true
+        let decodedPrefs = try JSONDecoder().decode(AppPreferences.self, from: JSONEncoder().encode(prefs))
+        precondition(decodedPrefs.previousSpeed == 1.35 && decodedPrefs.defaultSpeed == 1 && decodedPrefs == prefs)
+        prefs.selectSpeed(8)
+        precondition(prefs.defaultSpeed == 4)
+        prefs.selectSpeed(0)
+        precondition(prefs.defaultSpeed == 0.25)
+        let episode = try await api.fetchItemDetail(server: port443Server, itemId: "e1")
+        let siblings = try await api.playbackEpisodes(server: port443Server, item: episode)
+        precondition(siblings.map(\.id) == ["e1", "e2"])
+        print("PASS speed preference migration, bounds and same-season list without SeasonId")
         let sameOriginItem = try await api.fetchItemDetail(server: port443Server, itemId: "sameorigin")
         let sameOriginInfo = try await api.resolvePlayback(server: port443Server, item: sameOriginItem)
         precondition(sameOriginInfo.streamURL.port == nil)

@@ -169,6 +169,7 @@ struct DanmakuCandidate: Identifiable, Hashable {
     let extraId: String? // seasonId / cid / bvid
     var isExactEpisodeMatch: Bool = false
     var isSingleEntryMovie: Bool = false
+    var commentDuration: Double?
 
     var explicitSeason: Int? {
         DanmakuService.seasonHint(in: title) ?? episodeTitle.flatMap(DanmakuService.seasonHint)

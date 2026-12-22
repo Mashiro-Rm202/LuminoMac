@@ -206,11 +206,13 @@ final class DanmakuService {
         var loadedSegments = 0
         var missingSegments = 0
         var incompleteXML = false
+        var xmlFallback = false
 
         var pendingSegments: Int { max(0, totalSegments - loadedSegments - missingSegments) }
         var isPartial: Bool { incompleteXML || missingSegments > 0 || pendingSegments > 0 }
         var coverageText: String {
             if incompleteXML { return "XML 不完整" }
+            if xmlFallback { return "XML 弹幕池 · 非历史总量" }
             guard totalSegments > 0 else { return "本次获取" }
             var parts = ["\(loadedSegments)/\(totalSegments) 段"]
             if missingSegments > 0 { parts.append("\(missingSegments) 段失败") }
@@ -229,7 +231,7 @@ final class DanmakuService {
     ) async throws -> CommentResult {
         switch candidate.platform {
         case "bilibili":
-            return try await fetchBilibiliComments(cid: candidate.targetId)
+            return try await fetchBilibiliComments(cid: candidate.targetId, duration: candidate.commentDuration, position: position, onPreview: onPreview)
         case "qq":
             return try await fetchTencentComments(vid: candidate.targetId, position: position, onPreview: onPreview)
         case "dandanplay":
@@ -249,7 +251,7 @@ final class DanmakuService {
 
     // MARK: - Bilibili Direct URL Parser
 
-    func resolveBilibiliURL(_ rawURL: String) async throws -> (title: String, comments: [DanmakuComment], isPartial: Bool) {
+    func resolveBilibiliURL(_ rawURL: String) async throws -> (title: String, comments: [DanmakuComment], isPartial: Bool, coverage: String) {
         // Match BV id
         if let range = rawURL.range(of: #"BV[0-9A-Za-z]+"#, options: .regularExpression) {
             let bvid = String(rawURL[range])
@@ -261,6 +263,7 @@ final class DanmakuService {
                let d = json["data"] as? [String: Any] {
                 var title = (d["title"] as? String) ?? bvid
                 var cid = d["cid"] as? Int
+                var duration = (d["pages"] as? [[String: Any]])?.first?["duration"] as? Double ?? d["duration"] as? Double
                 if let page = URLComponents(string: rawURL)?.queryItems?.first(where: { $0.name == "p" }) {
                     guard let number = Int(page.value ?? ""), number > 0,
                           let pages = d["pages"] as? [[String: Any]],
@@ -270,11 +273,12 @@ final class DanmakuService {
                                       userInfo: [NSLocalizedDescriptionKey: "B站链接指定的分 P 不存在"])
                     }
                     cid = pageCID
+                    duration = selected["duration"] as? Double
                     title += " · P\(number) " + (selected["part"] as? String ?? "")
                 }
                 if let cid {
-                    let result = try await fetchBilibiliComments(cid: "\(cid)")
-                    return (title, result.comments, result.isPartial)
+                    let result = try await fetchBilibiliComments(cid: "\(cid)", duration: duration)
+                    return (title, result.comments, result.isPartial, result.coverageText)
                 }
             }
         }
@@ -293,8 +297,8 @@ final class DanmakuService {
                 if let ep = targetEp, let cid = ep["cid"] as? Int {
                     let sTitle = (result["title"] as? String) ?? ""
                     let epTitle = (ep["long_title"] as? String) ?? (ep["title"] as? String) ?? ""
-                    let batch = try await fetchBilibiliComments(cid: "\(cid)")
-                    return ("\(sTitle) \(epTitle)".trimmingCharacters(in: .whitespaces), batch.comments, batch.isPartial)
+                    let batch = try await fetchBilibiliComments(cid: "\(cid)", duration: (ep["duration"] as? Double).map { $0 / 1000 })
+                    return ("\(sTitle) \(epTitle)".trimmingCharacters(in: .whitespaces), batch.comments, batch.isPartial, batch.coverageText)
                 }
                 throw NSError(domain: "DanmakuService", code: 6,
                               userInfo: [NSLocalizedDescriptionKey: "B站链接指定的剧集不存在"])
@@ -415,7 +419,8 @@ final class DanmakuService {
                                 targetId: "\(matched.cid)",
                                 extraId: "\(seasonIdNum)",
                                 isExactEpisodeMatch: true,
-                                isSingleEntryMovie: eps.count == 1
+                                isSingleEntryMovie: eps.count == 1,
+                                commentDuration: matched.duration
                             ))
                             continue
                         }
@@ -433,7 +438,8 @@ final class DanmakuService {
                             targetId: "\(ep.cid)",
                             extraId: "\(seasonIdNum)",
                             isExactEpisodeMatch: episodeNumber == nil && eps.count == 1,
-                            isSingleEntryMovie: eps.count == 1
+                            isSingleEntryMovie: eps.count == 1,
+                            commentDuration: ep.duration
                         ))
                     }
                 }
@@ -460,7 +466,8 @@ final class DanmakuService {
                         for row in rows.prefix(3) {
                             guard let bvid = row["bvid"] as? String else { continue }
                             let title = stripHTMLTags((row["title"] as? String) ?? bvid)
-                            if let cid = await fetchBilibiliVideoCid(bvid: bvid) {
+                            if let video = await fetchBilibiliVideoCid(bvid: bvid) {
+                                let cid = video.cid
                                 candidates.append(DanmakuCandidate(
                                     id: "bili:\(cid)",
                                     platform: "bilibili",
@@ -472,7 +479,8 @@ final class DanmakuService {
                                     targetId: "\(cid)",
                                     extraId: bvid,
                                     isExactEpisodeMatch: false,
-                                    isSingleEntryMovie: false
+                                    isSingleEntryMovie: false,
+                                    commentDuration: video.duration
                                 ))
                             }
                         }
@@ -484,7 +492,7 @@ final class DanmakuService {
         return (candidates, candidates.isEmpty ? warning : nil)
     }
 
-    private func fetchBilibiliSeasonEpisodes(seasonId: Int) async -> [(index: Int?, title: String, cid: Int)]? {
+    private func fetchBilibiliSeasonEpisodes(seasonId: Int) async -> [(index: Int?, title: String, cid: Int, duration: Double?)]? {
         guard let url = URL(string: "https://api.bilibili.com/pgc/view/web/season?season_id=\(seasonId)") else { return nil }
         var req = URLRequest(url: url)
         req.setValue("https://www.bilibili.com/", forHTTPHeaderField: "Referer")
@@ -494,27 +502,91 @@ final class DanmakuService {
               let episodes = result["episodes"] as? [[String: Any]] else {
             return nil
         }
-        var out: [(Int?, String, Int)] = []
+        var out: [(Int?, String, Int, Double?)] = []
         for ep in episodes {
             guard let cid = ep["cid"] as? Int else { continue }
             let titleStr = (ep["title"] as? String) ?? ""
             let longTitle = (ep["long_title"] as? String) ?? ""
             let epNum = Self.episodeIndex(titleStr)
             let display = longTitle.isEmpty ? "第 \(titleStr) 集" : longTitle
-            out.append((epNum, display, cid))
+            out.append((epNum, display, cid, (ep["duration"] as? Double).map { $0 / 1000 }))
         }
         return out
     }
 
-    private func fetchBilibiliVideoCid(bvid: String) async -> Int? {
+    private func fetchBilibiliVideoCid(bvid: String) async -> (cid: Int, duration: Double?)? {
         guard let url = URL(string: "https://api.bilibili.com/x/web-interface/view?bvid=\(bvid)") else { return nil }
         guard let (data, _) = try? await session.data(from: url),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let d = json["data"] as? [String: Any] else { return nil }
-        return d["cid"] as? Int
+        guard let cid = d["cid"] as? Int else { return nil }
+        return (cid, (d["pages"] as? [[String: Any]])?.first?["duration"] as? Double ?? d["duration"] as? Double)
     }
 
-    private func fetchBilibiliComments(cid: String) async throws -> CommentResult {
+    private func fetchBilibiliComments(
+        cid: String, duration: Double?, position: Double = 0,
+        onPreview: (@MainActor (CommentResult) -> Void)? = nil
+    ) async throws -> CommentResult {
+        guard let id = UInt64(cid), id > 0 else { throw URLError(.badURL) }
+        // The public view response can advertise 100 segments for a 25 minute
+        // episode. Use the actual matched episode/page duration instead.
+        if let duration, duration.isFinite, duration > 0, duration <= 86400 {
+            let count = Int(ceil(duration / 360))
+            let first = Int(min(duration, max(0, position)) / 360) + 1
+            let order = (1...count).sorted { abs($0 - first) < abs($1 - first) }
+            var seen = Set<String>()
+            var rows: [DanmakuComment] = []
+            var loaded = 0
+            var missing = 0
+            var previewSent = false
+            try await withThrowingTaskGroup(of: [DanmakuComment]?.self) { group in
+                var cursor = 0
+                while cursor < count || !group.isEmpty {
+                    try Task.checkCancellation()
+                    while cursor < count && cursor - loaded - missing < 3 {
+                        let index = order[cursor]
+                        cursor += 1
+                        group.addTask {
+                            guard let url = URL(string: "https://api.bilibili.com/x/v2/dm/web/seg.so?type=1&oid=\(id)&segment_index=\(index)") else { return nil }
+                            var request = URLRequest(url: url, timeoutInterval: 7)
+                            request.setValue("https://www.bilibili.com/", forHTTPHeaderField: "Referer")
+                            guard let (data, response) = try? await self.session.data(for: request),
+                                  (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+                            return try? BiliSegment.decode(data, index: index)
+                        }
+                    }
+                    guard let result = try await group.next() else { break }
+                    try Task.checkCancellation()
+                    if let result {
+                        loaded += 1
+                        for row in result where seen.insert(row.id).inserted { rows.append(row) }
+                    } else {
+                        missing += 1
+                        if loaded == 0 && missing == 3 { group.cancelAll(); break }
+                    }
+                    if !previewSent, let onPreview, !rows.isEmpty, loaded + missing < count {
+                        previewSent = true
+                        await onPreview(CommentResult(comments: rows.sorted { $0.time < $1.time },
+                                                     totalSegments: count, loadedSegments: loaded, missingSegments: missing))
+                    }
+                }
+            }
+            try Task.checkCancellation()
+            if !rows.isEmpty {
+                let partial = CommentResult(comments: rows.sorted { $0.time < $1.time }, totalSegments: count,
+                                            loadedSegments: loaded, missingSegments: count - loaded)
+                if loaded == count { return partial }
+                let xml = try? await fetchBilibiliXML(cid: cid)
+                try Task.checkCancellation()
+                if let xml, xml.comments.count > rows.count { return xml }
+                return partial
+            }
+        }
+        try Task.checkCancellation()
+        return try await fetchBilibiliXML(cid: cid)
+    }
+
+    private func fetchBilibiliXML(cid: String) async throws -> CommentResult {
         guard let url = URL(string: "https://comment.bilibili.com/\(cid).xml") else {
             throw URLError(.badURL)
         }
@@ -535,7 +607,9 @@ final class DanmakuService {
             xmlData = data
         }
 
-        return try parseBilibiliXML(data: xmlData, source: "bilibili")
+        var result = try parseBilibiliXML(data: xmlData, source: "bilibili")
+        result.xmlFallback = true
+        return result
     }
 
     private func inflateRawDeflate(_ data: Data) -> Data? {
@@ -1055,5 +1129,72 @@ private final class BilibiliXMLParser: NSObject, XMLParserDelegate {
             text: text,
             source: source
         ))
+    }
+}
+
+// Minimal protobuf reader for DmSegMobileReply.elems and DanmakuElem.
+// All lengths are checked against the enclosing message before slicing.
+enum BiliSegment {
+    private struct Reader {
+        var bytes: Data
+
+        mutating func number() throws -> UInt64 {
+            var value: UInt64 = 0
+            for shift in stride(from: 0, through: 63, by: 7) {
+                guard let byte = bytes.popFirst(), shift < 63 || byte <= 1 else { throw URLError(.cannotParseResponse) }
+                value |= UInt64(byte & 127) << shift
+                if byte < 128 { return value }
+            }
+            throw URLError(.cannotParseResponse)
+        }
+
+        mutating func field() throws -> (key: UInt64, value: UInt64, payload: Data) {
+            let tag = try number()
+            guard tag >= 8, tag <= UInt32.max else { throw URLError(.cannotParseResponse) }
+            let length: UInt64
+            switch tag & 7 {
+            case 0: return (tag >> 3, try number(), Data())
+            case 1: length = 8
+            case 2: length = try number()
+            case 5: length = 4
+            default: throw URLError(.cannotParseResponse)
+            }
+            guard length <= bytes.count else { throw URLError(.cannotParseResponse) }
+            let part = bytes.prefix(Int(length))
+            bytes = bytes.dropFirst(Int(length))
+            return (tag >> 3, 0, part)
+        }
+    }
+
+    static func decode(_ data: Data, index: Int) throws -> [DanmakuComment] {
+        var reply = Reader(bytes: data)
+        var rows: [DanmakuComment] = []
+        while !reply.bytes.isEmpty {
+            try Task.checkCancellation()
+            let field = try reply.field()
+            guard field.key == 1 else { continue }
+            var element = Reader(bytes: field.payload)
+            var id: UInt64 = 0, ms: UInt64 = 0, mode: UInt64 = 1
+            var text = "", idString = ""
+            var color: UInt32 = 0xffffff
+            while !element.bytes.isEmpty {
+                let entry = try element.field()
+                switch entry.key {
+                case 1: id = entry.value
+                case 2: ms = entry.value
+                case 3: mode = entry.value
+                case 5: color = UInt32(truncatingIfNeeded: entry.value)
+                case 7: text = String(decoding: entry.payload, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                case 12: idString = String(decoding: entry.payload, as: UTF8.self)
+                default: break
+                }
+            }
+            guard !text.isEmpty, ms <= Int32.max else { continue }
+            if idString.isEmpty { idString = id == 0 ? "\(index)-\(rows.count)" : "\(id)" }
+            rows.append(DanmakuComment(id: "bilibili:\(idString)", time: Double(ms) / 1000,
+                                       mode: mode == 4 ? .bottom : mode == 5 ? .top : .scroll,
+                                       colorHex: color, text: text, source: "bilibili"))
+        }
+        return rows
     }
 }

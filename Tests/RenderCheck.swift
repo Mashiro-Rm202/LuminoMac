@@ -5,6 +5,21 @@ import AVFoundation
 import CoreMedia
 import CoreVideo
 
+// The offscreen test window has no system accessibility tree. Trigger the
+// actual button action only when SwiftUI has mounted and enabled the control.
+struct EpisodeTestButton: PrimitiveButtonStyle {
+    static let press = Notification.Name("LuminoChecks.pressEpisode")
+    @Environment(\.isEnabled) private var enabled
+    let name: String
+
+    func makeBody(configuration: Configuration) -> some View {
+        Button(configuration).buttonStyle(.plain)
+            .onReceive(NotificationCenter.default.publisher(for: Self.press)) { event in
+                if enabled, event.object as? String == name { configuration.trigger() }
+            }
+    }
+}
+
 @main struct RenderCheck {
     private static func makeSampleMP4(at url: URL, width: Int = 320, height: Int = 180, frameCount: Int = 36) async throws {
         if FileManager.default.fileExists(atPath: url.path) {
@@ -185,13 +200,24 @@ import CoreVideo
         defer { try? FileManager.default.removeItem(at: root) }
         let store = AppStore(storageDirectory: root)
         store.preferences.danmaku.enabled = false
-        let request = PlaybackRequest(title: "Window test", seriesTitle: nil, seasonNumber: nil,
-            episodeNumber: nil, streamURL: stream, headers: [:], allowInsecureTLS: false,
-            startPosition: 0, durationHint: 0, isLocal: false, localFilePath: nil, server: nil,
-            embyItem: nil, mediaSourceId: nil, externalSubtitles: [], playlist: [], currentIndex: 0)
+        let remote = stream.host == "127.0.0.1"
+        if remote {
+            let fixture = EmbyServer(name: "fixture", baseURL: stream.deletingLastPathComponent().absoluteString,
+                                     username: "test", accessToken: "fake", userId: "u")
+            store.servers = [fixture]
+            let item = try await EmbyClient.shared.fetchItemDetail(server: fixture, itemId: "e4")
+            store.preferences.prefetchNextEpisode = true
+            await store.playEmbyItem(item, server: fixture)
+            guard store.activePlayback?.playlist.count == 1 else { exit(25) }
+        } else {
+            store.activePlayback = PlaybackRequest(title: "Window test", seriesTitle: nil, seasonNumber: nil,
+                episodeNumber: nil, streamURL: stream, headers: [:], allowInsecureTLS: false,
+                startPosition: 0, durationHint: 0, isLocal: false, localFilePath: nil, server: nil,
+                embyItem: nil, mediaSourceId: nil, externalSubtitles: [], playlist: [], currentIndex: 0)
+        }
         let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 860, height: 520),
                               styleMask: [.titled, .resizable], backing: .buffered, defer: false)
-        let hosting = NSHostingView(rootView: PlayerView(request: request, onClose: {}).environmentObject(store))
+        let hosting = NSHostingView(rootView: MainShellView().environmentObject(store))
         window.contentView = hosting
         hosting.layoutSubtreeIfNeeded()
         func findHost(_ view: NSView) -> MPVMetalHostNSView? {
@@ -248,6 +274,33 @@ import CoreVideo
         guard !PlayerView.acceptsKey(key(124), in: window) else { exit(24) }
         window.makeFirstResponder(nil)
         editor.removeFromSuperview()
+        func letter(_ char: String, code: UInt16) {
+            NSApp.sendEvent(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 1,
+                windowNumber: window.windowNumber, context: nil, characters: char, charactersIgnoringModifiers: char,
+                isARepeat: false, keyCode: code)!)
+        }
+        store.preferences.speedShortcuts = true
+        letter("d", code: 2)
+        letter("d", code: 2)
+        letter("a", code: 0)
+        try await waitFor("D/D/A") { player.speed == 1.1 && !store.preferences.danmaku.enabled }
+        letter("s", code: 1)
+        try await waitFor("normal speed") { player.speed == 1 }
+        letter("s", code: 1)
+        try await waitFor("restore speed") { player.speed == 1.1 }
+        letter("s", code: 1)
+        // Toggle keys must ignore key-repeat events (M mute, D danmaku when speedShortcuts is off)
+        store.preferences.speedShortcuts = false
+        NSApp.sendEvent(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 1,
+            windowNumber: window.windowNumber, context: nil, characters: "d", charactersIgnoringModifiers: "d",
+            isARepeat: true, keyCode: 2)!)
+        guard !store.preferences.danmaku.enabled else { exit(26) }
+        NSApp.sendEvent(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 1,
+            windowNumber: window.windowNumber, context: nil, characters: "m", charactersIgnoringModifiers: "m",
+            isARepeat: true, keyCode: 46)!)
+        try await Task.sleep(nanoseconds: 80_000_000)
+        guard !player.isMuted else { exit(27) }
+        print("PASS D/D/A, S normal/restore and toggle repeat-key guard")
         NSApp.sendEvent(key(126))
         NSApp.sendEvent(key(126, repeatKey: true))
         NSApp.sendEvent(key(125))
@@ -264,6 +317,30 @@ import CoreVideo
             try await waitFor("shift backward") { player.pendingPosition == nil && abs(player.timePos - pausedAt - 5) < 0.4 }
         }
         print("PASS remote player keys, repeat, modifiers, editor and other windows", stream.scheme ?? "")
+        if remote {
+            try await size(CGSize(width: 1280, height: 900))
+            func press(_ name: String) async throws {
+                try await Task.sleep(for: .milliseconds(350))
+                let epoch = player.timelineID
+                NotificationCenter.default.post(name: EpisodeTestButton.press, object: name)
+                try await waitFor("switched " + name) { player.timelineID > epoch && player.hasLoadedFile }
+                print("PASS pressed", name)
+            }
+            try await press("previous")
+            try await press("next")
+            letter("e", code: 14)
+            try await press("row.5")
+            letter("e", code: 14)
+            try await press("row.3")
+            player.seek(to: 87)
+            player.setPaused(false)
+            try await waitFor("episode tail") { player.timePos >= 87 && !player.isPaused }
+            let epoch = player.timelineID
+            try await waitFor("episode auto-advance") {
+                player.timelineID > epoch && player.hasLoadedFile && player.timePos < 2 && !player.isPaused
+            }
+            print("PASS player fetched siblings, preloaded and advanced on EOF")
+        }
         player.load(url: hdr, paused: true)
         try await waitFor("HDR startup") { player.hasLoadedFile }
         let expectsEDR = (window.screen ?? NSScreen.main)?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1

@@ -154,6 +154,8 @@ private final class MPVQueueResources {
     var pendingSeek: (id: UInt64, target: Double, exact: Bool)?
     var seekAccepted = false
     var restartSeen = false
+    var seekVerifyTimer: DispatchSourceTimer?
+    var seekVerifyState: (id: UInt64, attempts: Int, stableTicks: Int, lastPosition: Double)?
     var cachePaused = false
     var mpv: OpaquePointer?
     var retainedWakeupBoxPtr: UnsafeMutableRawPointer?
@@ -181,6 +183,7 @@ private final class MPVQueueResources {
     var tempSubtitleFiles: [URL] = []
     var remoteSubtitles: [Int: ExternalSubtitleTrack] = [:]
     var requestedSubtitle: Int?
+    var requestedSubtitleWasManual: Bool = false
     var subtitleTasks: [Task<Void, Never>] = []
 
     var lastAppliedShaderHeight: Int = 0
@@ -224,10 +227,17 @@ private final class MPVQueueResources {
         subPosAnimTimer = nil
     }
 
+    func cancelSeekVerify() {
+        seekVerifyTimer?.cancel()
+        seekVerifyTimer = nil
+        seekVerifyState = nil
+    }
+
     func cleanupTempSubtitles() {
         subtitleTasks.forEach { $0.cancel() }
         subtitleTasks.removeAll()
         requestedSubtitle = nil
+        requestedSubtitleWasManual = false
         remoteSubtitles.removeAll()
         for url in tempSubtitleFiles {
             try? FileManager.default.removeItem(at: url)
@@ -240,6 +250,7 @@ private final class MPVQueueResources {
     func teardownOnQueue() {
         ranges.reset()
         cancelSubPosTimer()
+        cancelSeekVerify()
         releaseSleepAssertion()
         cleanupTempSubtitles()
         pendingExternalSubtitles = []
@@ -578,6 +589,8 @@ final class MPVController: ObservableObject {
         overrideASSSubtitleFont: Bool = false,
         externalSubtitles: [ExternalSubtitleTrack] = [],
         useRanges: Bool = false,
+        seed: RangeStream.Seed? = nil,
+        seedMatchKey: String? = nil,
         paused: Bool = false
     ) -> UInt64 {
         // Publish a complete new session before any worker can issue callbacks.
@@ -626,6 +639,7 @@ final class MPVController: ObservableObject {
             guard self.isLatestSession(sessionId) else { return }
 
             self.resources.ranges.reset()
+            self.resources.cancelSeekVerify()
             self.resources.startedPlayback = false
             self.resources.seekID = baseline
             self.resources.restartSeen = false
@@ -691,11 +705,17 @@ final class MPVController: ObservableObject {
             self.resetColorPipelineToAutoInternal()
 
             var target = url.isFileURL ? url.path : url.absoluteString
-            if useReader, let uri = self.resources.ranges.prepare(url: url, allowSelfSigned: allowInsecureTLS, onFailure: { [weak self] reason in
-                DispatchQueue.main.async {
-                    self?.fail(sessionId, message: "媒体分段读取失败", detail: reason)
+            if useReader, let uri = self.resources.ranges.prepare(
+                url: url,
+                allowSelfSigned: allowInsecureTLS,
+                seed: seed,
+                matchKey: seedMatchKey,
+                onFailure: { [weak self] reason in
+                    DispatchQueue.main.async {
+                        self?.fail(sessionId, message: "媒体分段读取失败", detail: reason)
+                    }
                 }
-            }) {
+            ) {
                 target = uri
             }
             self.loadEntry(target, sessionId: sessionId)
@@ -874,6 +894,7 @@ final class MPVController: ObservableObject {
             guard let self, self.seekGeneration == generation, self.isLatestSession(sid) else { return }
             self.mpvQueue.async { [weak self] in
                 guard let self, self.isLatestSession(sid), self.resources.sessionHasLoadedFile else { return }
+                self.resources.cancelSeekVerify()
                 self.resources.seekID = generation
                 self.resources.pendingSeek = (generation, target, exact)
                 self.resources.seekAccepted = false
@@ -891,6 +912,7 @@ final class MPVController: ObservableObject {
     }
 
     private func rejectSeek(_ sid: UInt64, _ generation: UInt64) {
+        resources.cancelSeekVerify()
         resources.pendingSeek = nil
         DispatchQueue.main.async {
             guard self.seekGeneration == generation else { return }
@@ -939,8 +961,9 @@ final class MPVController: ObservableObject {
             self.resources.userManuallySelectedSub = true
             self.resources.subtitleTasks.forEach { $0.cancel() }
             self.resources.requestedSubtitle = nil
+            self.resources.requestedSubtitleWasManual = false
             if let id, let sub = self.resources.remoteSubtitles[id] {
-                self.fetchRemoteSubtitle(id, sub, sessionId: self.resources.activeSessionId)
+                self.fetchRemoteSubtitle(id, sub, sessionId: self.resources.activeSessionId, manual: true)
             } else if let id {
                 self.setProperty("sid", "\(id)")
             } else {
@@ -1081,6 +1104,7 @@ final class MPVController: ObservableObject {
             self.resources.isTransitioningSession = true
             self.resources.sessionHasLoadedFile = false
             self.resources.cancelSubPosTimer()
+            self.resources.cancelSeekVerify()
             self.resources.startedEntry = nil
             self.resources.expectedEntry = nil
             self.command(["stop"])
@@ -1487,6 +1511,7 @@ final class MPVController: ObservableObject {
                 guard data.playlist_entry_id == resources.expectedEntry, isLatestSession(sessionId) else { return }
                 resources.startedEntry = nil
                 resources.sessionHasLoadedFile = false
+                resources.cancelSeekVerify()
                 resources.releaseSleepAssertion()
                 if data.reason == MPV_END_FILE_REASON_REDIRECT, data.playlist_insert_num_entries > 0 {
                     resources.expectedEntry = data.playlist_insert_id
@@ -1552,9 +1577,127 @@ final class MPVController: ObservableObject {
         }
     }
 
+    /// Pure decision model for bounded off-target seek verification.
+    /// When `PLAYBACK_RESTART` lands more than 1.5s away from `target` (e.g. HLS segment boundary
+    /// or sparse keyframes), we do NOT permanently stall or blindly trust a stale restart:
+    /// we re-check on `mpvQueue` until `!seeking` and the landed position is either within 1.5s,
+    /// at EOF, paused & stable across consecutive checks, or playing & steadily advancing.
+    enum SeekVerificationOutcome: Equatable {
+        case commitNow
+        case keepWaiting(nextStableTicks: Int, nextPosition: Double)
+        case giveUp
+    }
+
+    static func evaluateSeekVerificationStep(
+        target: Double,
+        currentPosition: Double,
+        previousPosition: Double,
+        isSeeking: Bool,
+        isPaused: Bool,
+        isPausedForCache: Bool,
+        isAtEOF: Bool,
+        attempts: Int,
+        stableTicks: Int
+    ) -> SeekVerificationOutcome {
+        if isAtEOF || (!isSeeking && abs(target - currentPosition) <= 1.5) {
+            return .commitNow
+        }
+        if attempts >= 15 {
+            return .giveUp
+        }
+        if isSeeking {
+            return .keepWaiting(nextStableTicks: 0, nextPosition: currentPosition)
+        }
+        if isPaused {
+            let nextStable = abs(currentPosition - previousPosition) <= 0.05 ? stableTicks + 1 : 0
+            return nextStable >= 2
+                ? .commitNow
+                : .keepWaiting(nextStableTicks: nextStable, nextPosition: currentPosition)
+        }
+        if isPausedForCache {
+            return .keepWaiting(nextStableTicks: 0, nextPosition: currentPosition)
+        }
+        let advancing = currentPosition > previousPosition + 0.02
+        let steady = abs(currentPosition - previousPosition) <= 0.05
+        if advancing {
+            let nextStable = stableTicks + 1
+            return nextStable >= 2
+                ? .commitNow
+                : .keepWaiting(nextStableTicks: nextStable, nextPosition: currentPosition)
+        }
+        if steady && attempts >= 4 {
+            // Audio-less still frame or end-clamped stream with no cache stall.
+            return .commitNow
+        }
+        return .keepWaiting(nextStableTicks: 0, nextPosition: currentPosition)
+    }
+
+    private func scheduleSeekVerification(sessionId sid: UInt64, seekId: UInt64, initialPosition: Double) {
+        if resources.seekVerifyTimer != nil && resources.seekVerifyState?.id == seekId {
+            return
+        }
+        resources.cancelSeekVerify()
+        resources.seekVerifyState = (id: seekId, attempts: 0, stableTicks: 0, lastPosition: initialPosition)
+        let timer = DispatchSource.makeTimerSource(queue: mpvQueue)
+        timer.schedule(deadline: .now() + .milliseconds(120), repeating: .milliseconds(120), leeway: .milliseconds(15))
+        timer.setEventHandler { [weak self] in
+            guard let self else {
+                timer.cancel()
+                return
+            }
+            guard !self.checkShuttingDown(),
+                  self.resources.sessionHasLoadedFile,
+                  self.isLatestSession(sid),
+                  let seek = self.resources.pendingSeek,
+                  seek.id == seekId,
+                  self.resources.seekAccepted,
+                  var state = self.resources.seekVerifyState,
+                  state.id == seekId else {
+                self.resources.cancelSeekVerify()
+                return
+            }
+            state.attempts += 1
+            var cur = 0.0
+            let hasTime = mpv_get_property(self.resources.mpv, "time-pos", MPV_FORMAT_DOUBLE, &cur) >= 0 && cur.isFinite
+            guard hasTime else {
+                if state.attempts >= 15 {
+                    self.resources.cancelSeekVerify()
+                } else {
+                    self.resources.seekVerifyState = state
+                }
+                return
+            }
+            let pos = max(0, cur)
+            let outcome = Self.evaluateSeekVerificationStep(
+                target: seek.target,
+                currentPosition: pos,
+                previousPosition: state.lastPosition,
+                isSeeking: self.getFlag("seeking"),
+                isPaused: self.getFlag("pause"),
+                isPausedForCache: self.getFlag("paused-for-cache"),
+                isAtEOF: self.getFlag("eof-reached"),
+                attempts: state.attempts,
+                stableTicks: state.stableTicks
+            )
+            switch outcome {
+            case .commitNow:
+                self.resources.cancelSeekVerify()
+                self.confirmRestart(sid, verified: true)
+            case .keepWaiting(let nextStable, let nextPos):
+                state.stableTicks = nextStable
+                state.lastPosition = nextPos
+                self.resources.seekVerifyState = state
+            case .giveUp:
+                self.resources.cancelSeekVerify()
+            }
+        }
+        resources.seekVerifyTimer = timer
+        timer.resume()
+    }
+
     // FILE_LOADED only guarantees headers. Commit a position after decoder restart,
     // and, for an explicit seek, after the matching command has also succeeded.
-    private func confirmRestart(_ sid: UInt64) {
+    private func confirmRestart(_ sid: UInt64, verified: Bool = false) {
         guard resources.sessionHasLoadedFile, isLatestSession(sid),
               resources.pendingSeek == nil || resources.seekAccepted,
               !getFlag("seeking") else { return }
@@ -1563,10 +1706,13 @@ final class MPVController: ObservableObject {
         if !hasTime && (resources.lastKnownDuration > 0 || resources.pendingSeek != nil) { return }
         let position = hasTime ? max(0, time) : 0
         let seek = resources.pendingSeek
-        if let seek, seek.exact, abs(seek.target - position) > 1.5 && !getFlag("eof-reached") {
-            // Older seek's restart or a decoder resync. Never accept the preview as fact.
+        if let seek, !verified, seek.exact, abs(seek.target - position) > 1.5 && !getFlag("eof-reached") {
+            // An off-target restart may be a late older seek or a genuine keyframe/HLS segment snap.
+            // Run a bounded re-check on mpvQueue (works while paused too) rather than hanging until timeout.
+            scheduleSeekVerification(sessionId: sid, seekId: seek.id, initialPosition: position)
             return
         }
+        resources.cancelSeekVerify()
         let first = !resources.startedPlayback
         let seekable = getFlag("seekable")
         if first, let layer = resources.retainedMetalLayer {
@@ -1625,9 +1771,10 @@ final class MPVController: ObservableObject {
 
     // The video may be hosted by a CDN. Resolve each subtitle with its own
     // credentials, then transfer only a local file to mpv.
-    private func fetchRemoteSubtitle(_ id: Int, _ sub: ExternalSubtitleTrack, sessionId: UInt64) {
+    private func fetchRemoteSubtitle(_ id: Int, _ sub: ExternalSubtitleTrack, sessionId: UInt64, manual: Bool) {
         resources.subtitleTasks.forEach { $0.cancel() }
         resources.requestedSubtitle = id
+        resources.requestedSubtitleWasManual = manual
         let task = Task.detached(priority: .utility) { [weak self] in
             var req = URLRequest(url: sub.url)
             req.allHTTPHeaderFields = sub.headers
@@ -1685,11 +1832,72 @@ final class MPVController: ObservableObject {
                 try? FileManager.default.removeItem(at: file)
                 return
             }
+            let wasManual = self.resources.requestedSubtitleWasManual
+            var shouldSelect = wasManual
+            if !wasManual {
+                // Re-verify auto-pick eligibility even if download took longer than the 12s grace window,
+                // without ever overriding a manual user choice, manual subtitle disable, or `.firstAvailable` semantics.
+                if self.resources.autoSelectSubtitle && !self.resources.userManuallySelectedSub {
+                    let candidateTrack = MPVTrack(
+                        id: id,
+                        type: "sub",
+                        title: sub.title,
+                        lang: sub.language,
+                        codec: sub.fileExtension,
+                        isSelected: false,
+                        isDefault: false,
+                        isExternal: true
+                    )
+                    let existingSubs = self.currentEmbeddedSubtitleTracksOnQueue()
+                    if let winner = Self.pickBestSubtitle(
+                        from: existingSubs + [candidateTrack],
+                        preference: self.resources.preferredSubtitleLang
+                    ), winner.track.id == id {
+                        shouldSelect = true
+                        self.resources.bestAutoSubScore = max(self.resources.bestAutoSubScore, winner.score)
+                    }
+                }
+            }
             self.resources.tempSubtitleFiles.append(file)
             self.resources.remoteSubtitles.removeValue(forKey: id)
             self.resources.requestedSubtitle = nil
-            self.addSubtitle(sub, path: file.path, select: self.resources.userManuallySelectedSub)
+            self.resources.requestedSubtitleWasManual = false
+            self.addSubtitle(sub, path: file.path, select: shouldSelect)
         }
+    }
+
+    private func currentEmbeddedSubtitleTracksOnQueue() -> [MPVTrack] {
+        guard let mpv = resources.mpv else { return [] }
+        var owned = mpv_node()
+        guard mpv_get_property(mpv, "track-list", MPV_FORMAT_NODE, &owned) >= 0 else { return [] }
+        defer { mpv_free_node_contents(&owned) }
+        guard owned.format == MPV_FORMAT_NODE_ARRAY, let list = owned.u.list?.pointee else { return [] }
+        var subs: [MPVTrack] = []
+        for i in 0..<Int(list.num) {
+            guard let row = list.values?[i], row.format == MPV_FORMAT_NODE_MAP,
+                  let fields = row.u.list?.pointee, let keys = fields.keys, let values = fields.values else { continue }
+            var strings: [String: String] = [:]
+            var flags = Set<String>()
+            var id = 0
+            for j in 0..<Int(fields.num) {
+                guard let key = keys[j] else { continue }
+                let name = String(cString: key)
+                let value = values[j]
+                if name == "id", value.format == MPV_FORMAT_INT64 { id = Int(value.u.int64) }
+                if value.format == MPV_FORMAT_FLAG && value.u.flag != 0 { flags.insert(name) }
+                if value.format == MPV_FORMAT_STRING, let str = value.u.string,
+                   name == "type" || name == "title" || name == "lang" || name == "codec" {
+                    strings[name] = String(cString: str)
+                }
+            }
+            guard strings["type"] == "sub", id > 0 else { continue }
+            subs.append(MPVTrack(
+                id: id, type: "sub", title: strings["title"], lang: strings["lang"],
+                codec: strings["codec"], isSelected: flags.contains("selected"),
+                isDefault: flags.contains("default"), isExternal: flags.contains("external")
+            ))
+        }
+        return subs
     }
 
     private func addSubtitle(_ sub: ExternalSubtitleTrack, path: String, select: Bool = false) {
@@ -1773,6 +1981,9 @@ final class MPVController: ObservableObject {
             if prop.format == MPV_FORMAT_FLAG, let ptr = prop.data?.assumingMemoryBound(to: CInt.self) {
                 let buf = ptr.pointee != 0
                 resources.cachePaused = buf
+                if !buf && resources.restartSeen && resources.pendingSeek != nil {
+                    confirmRestart(sessionId)
+                }
                 guard resources.startedPlayback, resources.pendingSeek == nil else { return }
                 if buf { resources.releaseSleepAssertion() }
                 else if !getFlag("pause") { resources.acquireSleepAssertion() }
@@ -1985,21 +2196,21 @@ final class MPVController: ObservableObject {
                             isSelected: false, isDefault: false, isExternal: true)
         }
         if snapshot == nil && resources.autoSelectSubtitle && !resources.userManuallySelectedSub,
-           let winner = pickBestSubtitle(from: subs + remote, preference: resources.preferredSubtitleLang),
+           let winner = Self.pickBestSubtitle(from: subs + remote, preference: resources.preferredSubtitleLang),
            let sub = resources.remoteSubtitles[winner.track.id] {
-            fetchRemoteSubtitle(winner.track.id, sub, sessionId: sessionId)
+            fetchRemoteSubtitle(winner.track.id, sub, sessionId: sessionId, manual: false)
         }
 
         // Smart auto-pick with late-arrival upgrade support (P1-11):
         // Allows late-loaded external preferred-language subtitles to replace an earlier lower-scoring embedded track
         // within 12s of FILE_LOADED, until the user manually chooses or disables subtitles.
         if resources.autoSelectSubtitle && !resources.userManuallySelectedSub && !subs.isEmpty {
-            if let best = pickBestSubtitle(from: subs, preference: resources.preferredSubtitleLang) {
+            if let best = Self.pickBestSubtitle(from: subs, preference: resources.preferredSubtitleLang) {
                 let withinGraceWindow = Date().timeIntervalSince(resources.fileLoadedWallTime) <= 12.0
                 let isFirstAutoPick = resources.bestAutoSubScore == Int.min
                 let currentSelectedScore: Int = {
                     if let cur = subs.first(where: { $0.id == selectedSid }) {
-                        return subtitleScore(cur, preference: resources.preferredSubtitleLang)
+                        return Self.subtitleScore(cur, preference: resources.preferredSubtitleLang)
                     }
                     return Int.min
                 }()
@@ -2026,7 +2237,7 @@ final class MPVController: ObservableObject {
         }
     }
 
-    private func subtitleScore(_ t: MPVTrack, preference: SubtitleLanguagePreference) -> Int {
+    static func subtitleScore(_ t: MPVTrack, preference: SubtitleLanguagePreference) -> Int {
         if preference == .firstAvailable {
             return (t.isDefault ? 10 : 0) + (t.isExternal ? 4 : 0)
         }
@@ -2060,7 +2271,7 @@ final class MPVController: ObservableObject {
             break
         }
 
-        if let codec = t.codec?.lowercased(), codec.contains("ass") || codec.contains("ssa") || codec.contains("srt") || codec.contains("subrip") {
+        if let codec = t.codec?.lowercased(), codec.contains("ass") || codec.contains("ssa") || codec.contains("srt") || codec.contains("subrip") || codec.contains("vtt") {
             s += 8
         }
         if t.isDefault { s += 6 }
@@ -2068,7 +2279,7 @@ final class MPVController: ObservableObject {
         return s
     }
 
-    private func pickBestSubtitle(from tracks: [MPVTrack], preference: SubtitleLanguagePreference) -> (track: MPVTrack, score: Int)? {
+    static func pickBestSubtitle(from tracks: [MPVTrack], preference: SubtitleLanguagePreference) -> (track: MPVTrack, score: Int)? {
         guard !tracks.isEmpty else { return nil }
         if preference == .firstAvailable {
             let chosen = tracks.first(where: { $0.isDefault }) ?? tracks[0]
@@ -2079,7 +2290,9 @@ final class MPVController: ObservableObject {
         var bestScore = subtitleScore(bestTrack, preference: preference)
         for t in tracks.dropFirst() {
             let sc = subtitleScore(t, preference: preference)
-            if sc > bestScore || (sc == bestScore && t.id < bestTrack.id) {
+            // Keep stable traversal order on tie so descending negative remote IDs (-2, -3, ...)
+            // never invert preference toward the last candidate.
+            if sc > bestScore {
                 bestTrack = t
                 bestScore = sc
             }

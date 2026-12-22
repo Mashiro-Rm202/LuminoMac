@@ -730,9 +730,10 @@ struct PlaybackRequest: Identifiable, Equatable {
     let server: EmbyServer?
     let embyItem: EmbyMediaItem?
     let mediaSourceId: String?
+    let isTranscoding: Bool
     let externalSubtitles: [ExternalSubtitleTrack]
-    var playlist: [EmbyMediaItem]
-    var currentIndex: Int
+    let playlist: [EmbyMediaItem]
+    let currentIndex: Int
 
     init(
         title: String,
@@ -759,6 +760,7 @@ struct PlaybackRequest: Identifiable, Equatable {
         server: EmbyServer?,
         embyItem: EmbyMediaItem?,
         mediaSourceId: String?,
+        isTranscoding: Bool = false,
         externalSubtitles: [ExternalSubtitleTrack],
         playlist: [EmbyMediaItem],
         currentIndex: Int
@@ -787,6 +789,7 @@ struct PlaybackRequest: Identifiable, Equatable {
         self.server = server
         self.embyItem = embyItem
         self.mediaSourceId = mediaSourceId
+        self.isTranscoding = isTranscoding
         self.externalSubtitles = externalSubtitles
         self.playlist = playlist
         self.currentIndex = currentIndex
@@ -798,6 +801,46 @@ struct PlaybackRequest: Identifiable, Equatable {
 
     static func == (lhs: PlaybackRequest, rhs: PlaybackRequest) -> Bool {
         lhs.id == rhs.id
+    }
+}
+
+/// Unified effective-start-position resolution shared by initial launch, in-session episode switching,
+/// and next-episode prefetching.
+/// Priority:
+/// 1. Explicit start override (e.g. "从头播放" or explicit timestamp)
+/// 2. Latest confirmed progress recorded in the current player session for `(serverId, itemId)`
+///    (0 when completed or restarted, overriding stale snapshot metadata from when the list loaded)
+/// 3. Server-reported progress on `item` (preserves newer cross-device progress on fresh launch)
+/// 4. Local watch history fallback when the server reported no progress
+enum EmbyResumePolicy {
+    static func sessionKey(serverId: UUID, itemId: String) -> String {
+        "\(serverId.uuidString):\(itemId)"
+    }
+
+    static func effectiveStartPosition(
+        explicitStart: Double? = nil,
+        sessionConfirmedPosition: Double? = nil,
+        item: EmbyMediaItem,
+        localHistoryEntry: WatchHistoryEntry?
+    ) -> Double {
+        let duration = item.durationSeconds
+        if let explicitStart, explicitStart.isFinite {
+            let clamped = max(0, explicitStart)
+            return WatchHistoryEntry.completed(position: clamped, duration: duration) ? 0 : clamped
+        }
+        if let sessionPos = sessionConfirmedPosition, sessionPos.isFinite {
+            let clamped = max(0, sessionPos)
+            return WatchHistoryEntry.completed(position: clamped, duration: duration) ? 0 : clamped
+        }
+        let rawStart: Double
+        if item.progressFraction > 0.01 {
+            rawStart = item.playbackPositionSeconds
+        } else if let local = localHistoryEntry, !local.isCompleted, local.progress > 0.01 {
+            rawStart = local.positionSeconds
+        } else {
+            rawStart = 0
+        }
+        return WatchHistoryEntry.completed(position: rawStart, duration: duration) ? 0 : rawStart
     }
 }
 
@@ -836,6 +879,16 @@ struct AppPreferences: Codable, Equatable {
     var anime4KMode: Anime4KMode = .off
     var defaultVolume: Double = 100
     var defaultSpeed: Double = 1.0
+    var prefetchNextEpisode = false
+    var speedShortcuts = false
+    var previousSpeed = 1.5
+
+    mutating func selectSpeed(_ value: Double) {
+        guard value.isFinite else { return }
+        defaultSpeed = min(4, max(0.25, (value * 100).rounded() / 100))
+        if defaultSpeed != 1 { previousSpeed = defaultSpeed }
+    }
+
     var autoPlayNextEpisode: Bool = true
     var skipIntroSeconds: Double = 0
     var autoSelectSubtitle: Bool = true
@@ -859,6 +912,11 @@ struct AppPreferences: Codable, Equatable {
         anime4KMode = c.decodeLossy(Anime4KMode.self, forKey: .anime4KMode, default: .off)
         defaultVolume = c.decodeLossy(Double.self, forKey: .defaultVolume, default: 100)
         defaultSpeed = c.decodeLossy(Double.self, forKey: .defaultSpeed, default: 1.0)
+        prefetchNextEpisode = c.decodeLossy(Bool.self, forKey: .prefetchNextEpisode, default: false)
+        speedShortcuts = c.decodeLossy(Bool.self, forKey: .speedShortcuts, default: false)
+        previousSpeed = c.decodeLossy(Double.self, forKey: .previousSpeed, default: 1.5)
+        if !(0.25...4).contains(previousSpeed) || previousSpeed == 1 { previousSpeed = 1.5 }
+        selectSpeed(defaultSpeed)
         autoPlayNextEpisode = c.decodeLossy(Bool.self, forKey: .autoPlayNextEpisode, default: true)
         skipIntroSeconds = c.decodeLossy(Double.self, forKey: .skipIntroSeconds, default: 0)
         autoSelectSubtitle = c.decodeLossy(Bool.self, forKey: .autoSelectSubtitle, default: true)

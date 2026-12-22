@@ -218,13 +218,33 @@ struct SettingsView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("剧集播完后自动连播下一集")
                                 .font(.system(size: 13.5, weight: .semibold))
-                            Text("结束时弹出 5 秒倒计时提示，可随时取消")
+                            Text(store.preferences.prefetchNextEpisode ? "预加载开启时自动接播，可在片尾取消" : "结束时弹出 5 秒倒计时提示，可随时取消")
                                 .font(.system(size: 12))
                                 .foregroundStyle(palette.secondaryText)
                         }
                     }
                     .toggleStyle(.switch)
                     .tint(palette.success)
+
+                    Divider().overlay(palette.border)
+                    Toggle(isOn: $store.preferences.prefetchNextEpisode) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("片尾预加载下一集")
+                            Text("最后 30 秒预取下一集开头约 10 秒，最多 64 MiB。开启自动连播时，片尾直接切集。")
+                                .font(.system(size: 12)).foregroundStyle(palette.secondaryText)
+                        }
+                    }
+                    .toggleStyle(.switch).tint(palette.success)
+
+                    Divider().overlay(palette.border)
+                    Toggle(isOn: $store.preferences.speedShortcuts) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("倍速快捷键")
+                            Text("A 减速 · D 加速 · S 切换原速与上次倍速。开启后 D 不再切换弹幕。")
+                                .font(.system(size: 12)).foregroundStyle(palette.secondaryText)
+                        }
+                    }
+                    .toggleStyle(.switch).tint(palette.success)
                 }
 
                 // Danmaku section
