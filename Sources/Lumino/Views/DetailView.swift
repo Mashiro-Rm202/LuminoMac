@@ -117,6 +117,10 @@ struct DetailView: View {
     @State private var selectedMediaSourceId: String?
     @State private var isFavorite: Bool
     @State private var isPlayed: Bool
+    @State private var favoritePending = false
+    @State private var playedPending = false
+    @State private var favoriteVersion = 0
+    @State private var playedVersion = 0
     @State private var isLoadingEpisodes = false
     @State private var episodeError: String?
 
@@ -433,6 +437,7 @@ struct DetailView: View {
                                 }
                             }
                             .buttonStyle(LuminoGlassButtonStyle())
+                            .disabled(favoritePending)
 
                             Button {
                                 togglePlayed()
@@ -444,6 +449,7 @@ struct DetailView: View {
                                 }
                             }
                             .buttonStyle(LuminoGlassButtonStyle())
+                            .disabled(playedPending)
                         }
                         .padding(.top, 4)
                     }
@@ -816,12 +822,14 @@ struct DetailView: View {
     // MARK: - Data Loading & Sync
 
     private func loadFullDetails() async {
+        let favoriteAtStart = favoriteVersion
+        let playedAtStart = playedVersion
         // If user tapped an Episode from Resume, jump into full detail and also fetch sibling episodes
         if let full = try? await EmbyClient.shared.fetchItemDetail(server: server, itemId: item.id) {
             guard !Task.isCancelled else { return }
             detailedItem = full
-            isFavorite = full.isFavorite
-            isPlayed = full.isPlayed
+            if !favoritePending && favoriteAtStart == favoriteVersion { isFavorite = full.isFavorite }
+            if !playedPending && playedAtStart == playedVersion { isPlayed = full.isPlayed }
             // Preserve user's currently chosen version if it still exists in fresh details (P1-07)
             if let existingChoice = selectedMediaSourceId,
                full.mediaSources.contains(where: { $0.id == existingChoice }) {
@@ -889,9 +897,13 @@ struct DetailView: View {
     }
 
     private func toggleFavorite() {
+        guard !favoritePending else { return }
+        favoritePending = true
+        favoriteVersion += 1
         let next = !isFavorite
         isFavorite = next
         Task {
+            defer { favoritePending = false }
             do {
                 try await EmbyClient.shared.setFavorite(server: server, itemId: detailedItem.id, isFavorite: next)
                 store.showToast(next ? "已加入 Emby 收藏" : "已取消收藏")
@@ -904,9 +916,13 @@ struct DetailView: View {
     }
 
     private func togglePlayed() {
+        guard !playedPending else { return }
+        playedPending = true
+        playedVersion += 1
         let next = !isPlayed
         isPlayed = next
         Task {
+            defer { playedPending = false }
             do {
                 try await EmbyClient.shared.setPlayed(server: server, itemId: detailedItem.id, isPlayed: next)
                 store.showToast(next ? "已标记为已看" : "已标记为未看")

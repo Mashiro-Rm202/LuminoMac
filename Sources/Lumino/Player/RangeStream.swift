@@ -107,9 +107,12 @@ final class RangeStream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private var exhausted = false
     private var data = Data()
     private var prefix = Data()
+    private var pendingSeed: Seed?
+    private var requireValidator = false
     private(set) var seedMatchMode: String?
     static let firstPage = 1024 * 1024
     private var initialBudget = RangeStream.firstPage
+    private var probeBudget: Int64?
     // A cold origin may need more than one normal read timeout just to
     // redirect to storage. Keep a single deadline across redirects/retries.
     private var openingDeadline: TimeInterval?
@@ -150,23 +153,45 @@ final class RangeStream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
             return nil
         }
         let port = comps.port ?? (scheme == "https" ? 443 : 80)
-        let filteredQuery: [(String, String)] = (comps.queryItems ?? [])
-            .filter { $0.name.lowercased() != "playsessionid" }
-            .map { ($0.name.lowercased(), $0.value ?? "") }
-            .sorted { a, b in a.0 == b.0 ? a.1 < b.1 : a.0 < b.0 }
-        var canonical = "\(scheme)://\(host):\(port)|\(itemId)|\(mediaSourceId)|\(comps.percentEncodedPath)"
-        for (k, v) in filteredQuery {
-            canonical += "|\(k)=\(v)"
-        }
-        let digest = SHA256.hash(data: Data(canonical.utf8))
-        return digest.map { String(format: "%02x", $0) }.joined()
+        let query = comps.queryItems ?? []
+        let sessions = query.filter { $0.name.lowercased() == "playsessionid" }
+        let sources = query.filter { $0.name.lowercased() == "mediasourceid" }
+        let flags = query.filter { $0.name.lowercased() == "static" }
+        let staticEndpoint = flags.count == 1 && flags[0].value?.lowercased() == "true"
+        let canRotate = staticEndpoint && sessions.count == 1 && !(sessions[0].value ?? "").isEmpty
+            && sources.count == 1 && sources[0].value == mediaSourceId
+        // Retain raw spelling, duplicate ordering, nil vs empty values and encoded delimiters.
+        // Endpoints without explicit static identity are eligible only for byte-identical URLs.
+        let raw = (comps.percentEncodedQuery ?? "").components(separatedBy: "&")
+        let pieces = canRotate ? raw.filter {
+            $0.components(separatedBy: "=").first?.lowercased() != "playsessionid"
+        } : [url.absoluteString]
+        let identity = [scheme, host, String(port), itemId, mediaSourceId, comps.percentEncodedPath,
+                        canRotate ? "static" : "exact"] + pieces
+        guard let encoded = try? JSONEncoder().encode(identity) else { return nil }
+        return SHA256.hash(data: encoded).map { String(format: "%02x", $0) }.joined()
     }
 
-    private static func isWeakETag(_ etag: String?) -> Bool {
-        guard let trimmed = etag?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
-            return false
+    // A signed CDN URL can be reused only verbatim, even when its query looks like Emby.
+    static func previewMatchKey(for url: URL, serverOrigin: URL?, itemId: String?,
+                                mediaSourceId: String?, isTranscoding: Bool) -> String? {
+        guard !isTranscoding, let serverOrigin, let itemId, !itemId.isEmpty,
+              let mediaSourceId, !mediaSourceId.isEmpty, eligible(url) else { return nil }
+        if EmbyClient.isSameOrigin(url, serverOrigin) {
+            return sameOriginStaticMatchKey(for: url, serverOrigin: serverOrigin, itemId: itemId,
+                                            mediaSourceId: mediaSourceId, isTranscoding: false)
         }
-        return trimmed.lowercased().hasPrefix("w/")
+        let identity = ["external", serverOrigin.absoluteString, itemId, mediaSourceId, url.absoluteString]
+        guard let encoded = try? JSONEncoder().encode(identity) else { return nil }
+        return SHA256.hash(data: encoded).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func strongETag(_ raw: String?) -> String? {
+        guard let tag = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              tag.utf8.count >= 2, tag.first == "\"", tag.last == "\"",
+              tag.utf8.dropFirst().dropLast().allSatisfy({ $0 == 33 || (35...126).contains($0) || $0 >= 128 })
+        else { return nil }
+        return tag
     }
 
     struct Seed {
@@ -184,6 +209,13 @@ final class RangeStream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         private let reader: RangeStream
         private let matchKey: String?
         private let started = ProcessInfo.processInfo.systemUptime
+
+        var needsRefresh: Bool {
+            if ProcessInfo.processInfo.systemUptime - started >= 90 { return true }
+            return reader.condition.withLock {
+                reader.failed != nil && !reader.recoverableTimeout && reader.failed != "no validator"
+            }
+        }
 
         static func byteBudget(bitrate: Int?, size: Int64?, duration: Double, startPosition: Double = 0) -> Int {
             // When resuming deep into the next episode, prefetch only the 1 MiB container header
@@ -216,6 +248,7 @@ final class RangeStream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
             self.matchKey = matchKey
             reader = RangeStream(url: url, allowSelfSigned: allowSelfSigned, resourceTimeout: resourceTimeout) { _ in }
             reader.condition.withLock {
+                reader.requireValidator = true
                 reader.initialBudget = Self.byteBudget(bitrate: bitrate, size: size, duration: duration, startPosition: startPosition)
                 reader.begin()
             }
@@ -255,36 +288,13 @@ final class RangeStream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         self.onFailure = onFailure
         if let seed {
             let age = ProcessInfo.processInfo.systemUptime - seed.created
-            let exactMatch = seed.url.absoluteString == url.absoluteString
-            let sessionMatch = !exactMatch
-                && matchKey != nil
-                && seed.matchKey != nil
-                && seed.matchKey == matchKey
-                && !Self.isWeakETag(seed.etag)
-            if age >= 0 && age < 90 && (exactMatch || sessionMatch) {
-                prefix = seed.bytes
-                total = seed.total
-                validator = seed.etag
-                seedMatchMode = exactMatch ? "exact" : "session-id"
-                PlaybackLogger.shared.record(
-                    level: "info",
-                    category: "prefetch",
-                    message: "seed hit bytes=\(seed.bytes.count) mode=\(exactMatch ? "exact" : "session-id")"
-                )
+            let exact = seed.url.absoluteString == url.absoluteString
+            let identityMatches = seed.matchKey == matchKey && (matchKey != nil || exact)
+            if age >= 0, age < 90, identityMatches, Self.strongETag(seed.etag) != nil {
+                pendingSeed = seed
             } else {
-                let reason: String
-                if age < 0 || age >= 90 {
-                    reason = "expired"
-                } else if !exactMatch && matchKey != nil && seed.matchKey == matchKey && Self.isWeakETag(seed.etag) {
-                    reason = "weak-etag"
-                } else {
-                    reason = "url-mismatch"
-                }
-                PlaybackLogger.shared.record(
-                    level: "info",
-                    category: "prefetch",
-                    message: "seed miss reason=\(reason)"
-                )
+                let reason = !identityMatches ? "identity" : (age >= 90 ? "expired" : "validator")
+                PlaybackLogger.shared.record(level: "info", category: "prefetch", message: "seed miss reason=\(reason)")
             }
         }
         super.init()
@@ -326,7 +336,7 @@ final class RangeStream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         if start == 0 && data.count > prefix.count { prefix = data }
         start = offset
         // Subsequent ranges are streamed progressively, not accumulated before first read.
-        let budget: Int64 = start == 0 ? Int64(initialBudget) : 8 * 1024 * 1024
+        let budget: Int64 = probeBudget ?? (start == 0 ? Int64(initialBudget) : 8 * 1024 * 1024)
         limit = start + min(budget, (total ?? Int64.max) - start) - 1
         failed = nil
         recoverableTimeout = false
@@ -334,7 +344,7 @@ final class RangeStream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         receivedHeader = false
         data = Data()
         guard let session else { failed = "session unavailable"; return }
-        if total == nil && start == 0 && openingDeadline == nil {
+        if total == nil && openingDeadline == nil {
             openingDeadline = ProcessInfo.processInfo.systemUptime + 13
         }
         let next = session.dataTask(with: request(finalURL ?? policy.origin))
@@ -354,9 +364,46 @@ final class RangeStream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         return pos
     }
 
+    // Called only by the serial demux consumer with condition held. Reuse the
+    // first real follow-up range as the probe. Never publish speculative size or bytes.
+    private func validatePendingSeed() {
+        guard let seed = pendingSeed else { return }
+        pendingSeed = nil
+        let saved = offset
+        offset = min(Int64(seed.bytes.count), seed.total - 1)
+        // Header-only prefetch for an existing resume point should not pull another 8 MiB.
+        probeBudget = seed.bytes.count <= Self.firstPage ? 1 : 8 * 1024 * 1024
+        let ok = ensureAvailable(headerOnly: true)
+        probeBudget = nil
+        offset = saved
+        guard !cancelled else { return }
+        guard ok, total == seed.total, Self.strongETag(validator) == Self.strongETag(seed.etag),
+              ProcessInfo.processInfo.systemUptime - seed.created < 90 else {
+            // A changed/shorter object may return a 416. Reopen at zero even in that case.
+            task?.cancel()
+            task = nil
+            failed = nil
+            validator = nil
+            total = nil
+            finalURL = nil
+            data = Data()
+            prefix = Data()
+            receivedHeader = false
+            retries = 0
+            PlaybackLogger.shared.record(level: "info", category: "prefetch", message: "seed miss reason=entity")
+            return
+        }
+        requireValidator = true
+        prefix = seed.bytes
+        seedMatchMode = seed.url.absoluteString == policy.origin.absoluteString ? "exact" : "session-id"
+        PlaybackLogger.shared.record(level: "info", category: "prefetch",
+            message: "seed hit bytes=\(prefix.count) mode=\(seedMatchMode ?? "")")
+    }
+
     func size() -> Int64 {
         condition.lock()
         defer { condition.unlock() }
+        validatePendingSeed()
         if total == nil { _ = ensureAvailable(headerOnly: true) }
         return total ?? -1
     }
@@ -364,6 +411,7 @@ final class RangeStream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     func read(_ buffer: UnsafeMutablePointer<CChar>, _ count: UInt64) -> Int64 {
         condition.lock()
         defer { condition.unlock() }
+        validatePendingSeed()
         guard !cancelled else { return -1 }
         if total == offset || count == 0 { return 0 }
         if offset < prefix.count {
@@ -403,7 +451,7 @@ final class RangeStream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
                     begin()
                     continue
                 }
-                onFailure(reason)
+                if probeBudget == nil { onFailure(reason) }
                 return false
             }
             if task == nil || exhausted || offset < start || offset > limit || (receivedHeader && offset > responseEnd) {
@@ -456,6 +504,10 @@ final class RangeStream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
             return
         }
         let etag = http.value(forHTTPHeaderField: "ETag")
+        if requireValidator && Self.strongETag(etag) == nil {
+            failed = "no validator"
+            return
+        }
         if let validator, let etag, validator != etag { failed = "changed media"; return }
         if let etag { validator = etag }
         if http.url != policy.origin { finalURL = http.url }

@@ -96,10 +96,10 @@ struct NetworkCheck {
         // Round 15 loopback HTTP checks:
         // A. PlaySessionId rotation reuse + different MediaSourceId rejection + ETag mismatch guard
         let baseOrigin = URL(string: base)!
-        let sessPreviewURL = URL(string: "\(base)/session-next.mkv?MediaSourceId=src1&PlaySessionId=p1&api_key=tok1")!
-        let sessFormalURL = URL(string: "\(base)/session-next.mkv?MediaSourceId=src1&PlaySessionId=f2&api_key=tok1")!
-        let sessOtherSrcURL = URL(string: "\(base)/session-next.mkv?MediaSourceId=src2&PlaySessionId=f3&api_key=tok1")!
-        let sessChangedETagURL = URL(string: "\(base)/session-next.mkv?MediaSourceId=src1&PlaySessionId=f4&api_key=tok1&etag=v2")!
+        let sessPreviewURL = URL(string: "\(base)/session-next.mkv?MediaSourceId=src1&Static=true&PlaySessionId=p1&api_key=tok1")!
+        let sessFormalURL = URL(string: "\(base)/session-next.mkv?MediaSourceId=src1&Static=true&PlaySessionId=f2&api_key=tok1")!
+        let sessOtherSrcURL = URL(string: "\(base)/session-next.mkv?MediaSourceId=src2&Static=true&PlaySessionId=f3&api_key=tok1")!
+        let sessChangedETagURL = URL(string: "\(base)/session-next.mkv?MediaSourceId=src1&Static=true&PlaySessionId=f4&api_key=tok1&etag=v2")!
         let sessPreviewKey = RangeStream.sameOriginStaticMatchKey(for: sessPreviewURL, serverOrigin: baseOrigin, itemId: "e5", mediaSourceId: "src1", isTranscoding: false)
         let sessFormalKey = RangeStream.sameOriginStaticMatchKey(for: sessFormalURL, serverOrigin: baseOrigin, itemId: "e5", mediaSourceId: "src1", isTranscoding: false)
         let sessOtherKey = RangeStream.sameOriginStaticMatchKey(for: sessOtherSrcURL, serverOrigin: baseOrigin, itemId: "e5", mediaSourceId: "src2", isTranscoding: false)
@@ -114,15 +114,25 @@ struct NetworkCheck {
         // Different MediaSourceId -> MUST NOT reuse seed (triggers second byte-0 request)
         player.load(url: sessOtherSrcURL, useRanges: true, seed: sessSeed, seedMatchKey: sessOtherKey)
         try await waitFor("reject seed for different mediaSourceId") { player.hasLoadedFile && player.timePos > 0.1 }
-        // Strong ETag change on follow-up range after seed reuse -> fails with "changed media"
-        let etagPrevURL = URL(string: "\(base)/etag-change.mkv?MediaSourceId=src1&PlaySessionId=e1&api_key=tok1")!
-        let etagFormURL = URL(string: "\(base)/etag-change.mkv?MediaSourceId=src1&PlaySessionId=e2&api_key=tok1")!
+        // Same URL, different identity must not get through the exact-match path.
+        let wrongIdentity = RangeStream(url: sessPreviewURL, allowSelfSigned: false, seed: sessSeed, matchKey: sessOtherKey) { _ in }
+        precondition(wrongIdentity.size() > 0 && wrongIdentity.seedMatchMode == nil)
+        wrongIdentity.cancel()
+        // The preview has a deliberately poisoned prefix. The first byte exposed must be formal data.
+        let etagPrevURL = URL(string: "\(base)/etag-change.mkv?MediaSourceId=src1&Static=true&PlaySessionId=e1&api_key=tok1")!
+        let etagFormURL = URL(string: "\(base)/etag-change.mkv?MediaSourceId=src1&Static=true&PlaySessionId=e2&api_key=tok1")!
         let etagPrevKey = RangeStream.sameOriginStaticMatchKey(for: etagPrevURL, serverOrigin: baseOrigin, itemId: "e5", mediaSourceId: "src1", isTranscoding: false)
         let etagFormKey = RangeStream.sameOriginStaticMatchKey(for: etagFormURL, serverOrigin: baseOrigin, itemId: "e5", mediaSourceId: "src1", isTranscoding: false)
         let etagPreview = RangeStream.Preview(url: etagPrevURL, allowSelfSigned: false, bitrate: 4_000_000, size: nil, duration: 180, matchKey: etagPrevKey)
         try await waitFor("etag preview ready") { etagPreview.snapshot() != nil }
-        player.load(url: etagFormURL, useRanges: true, seed: etagPreview.snapshot(), seedMatchKey: etagFormKey)
-        try await waitFor("etag mismatch fails with changed media") { player.errorDetail == "changed media" }
+        let changed = RangeStream(url: etagFormURL, allowSelfSigned: false, seed: etagPreview.snapshot(), matchKey: etagFormKey) { _ in }
+        var bytes = [CChar](repeating: 0, count: 4)
+        let read = changed.read(&bytes, 4)
+        precondition(read == 4 && bytes == [82, 73, 70, 70] && changed.seedMatchMode == nil)
+        changed.cancel()
+        let noTag = RangeStream.Preview(url: url("media"), allowSelfSigned: false, bitrate: nil, size: nil, duration: 180)
+        try await Task.sleep(nanoseconds: 200_000_000)
+        precondition(noTag.snapshot(allowPartial: true) == nil)
         let sessChangedKey = RangeStream.sameOriginStaticMatchKey(for: sessChangedETagURL, serverOrigin: baseOrigin, itemId: "e5", mediaSourceId: "src1", isTranscoding: false)
         precondition(sessChangedKey != sessPreviewKey)
 
@@ -142,6 +152,10 @@ struct NetworkCheck {
         let resumePreview = RangeStream.Preview(url: url("resume-preview"), allowSelfSigned: false, bitrate: 20_000_000, size: nil, duration: 1800, startPosition: 600)
         try await waitFor("resume header preview ready") { resumePreview.snapshot() != nil }
         precondition(resumePreview.snapshot()?.byteCount == RangeStream.firstPage)
+        let resumed = RangeStream(url: url("resume-preview"), allowSelfSigned: false,
+                                  seed: resumePreview.snapshot()) { _ in preconditionFailure("resume probe") }
+        precondition(resumed.size() > RangeStream.firstPage && resumed.seedMatchMode == "exact")
+        resumed.cancel()
 
         // D. Slow remote external subtitle auto-selection & manual disable override protection
         let slowSub = ExternalSubtitleTrack(
@@ -149,12 +163,20 @@ struct NetworkCheck {
             url: URL(string: "\(base)/slow-sub.srt")!,
             headers: [:], allowSelfSigned: false, fileExtension: "srt"
         )
-        player.load(url: url("media"), autoSelectSubtitle: true, preferredSubtitleLanguage: .simplifiedChinese, externalSubtitles: [slowSub], useRanges: true)
-        try await waitFor("auto-selected slow remote subtitle") { player.hasLoadedFile && player.currentSubtitleId > 0 }
-        player.load(url: url("media"), autoSelectSubtitle: true, preferredSubtitleLanguage: .simplifiedChinese, externalSubtitles: [slowSub], useRanges: true)
+        let withVideo = CommandLine.arguments.count > 2
+        let subMedia = url(withVideo ? "indexed" : "media")
+        player.load(url: subMedia, autoSelectSubtitle: true, preferredSubtitleLanguage: .simplifiedChinese, externalSubtitles: [slowSub], useRanges: true)
+        try await waitFor("loaded before slow remote subtitle") { player.hasLoadedFile }
+        if withVideo { try await waitFor("temporary embedded subtitle") { player.currentSubtitleId > 0 } }
+        let embedded = player.currentSubtitleId
+        try await waitFor("auto-selected remote subtitle after 12s grace", attempts: 850) {
+            player.currentSubtitleId > 0 && player.currentSubtitleId != embedded
+        }
+        player.load(url: subMedia, autoSelectSubtitle: true, preferredSubtitleLanguage: .simplifiedChinese, externalSubtitles: [slowSub], useRanges: true)
         try await waitFor("file loaded before manual sub off") { player.hasLoadedFile }
+        try await Task.sleep(nanoseconds: 250_000_000)
         player.selectSubtitleTrack(nil)
-        try await Task.sleep(nanoseconds: 600_000_000)
+        try await Task.sleep(nanoseconds: 13_500_000_000)
         guard player.currentSubtitleId <= 0 else {
             print("FAIL manual subtitle off was overridden by late remote subtitle:", player.currentSubtitleId)
             exit(6)
@@ -172,15 +194,27 @@ struct NetworkCheck {
             let hlsURL = URL(string: "\(base)/hls/index.m3u8")!
             player.load(url: hlsURL, useRanges: false, paused: true)
             try await waitFor("HLS paused startup") { player.hasLoadedFile && player.isPaused }
+            let verifyBefore = player.verifiedSeekCount
+            player.testSeekLanding = 10
             player.seek(to: 12.5, exact: true)
             try await waitFor("HLS paused seek settles without 14s timeout", attempts: 200) {
-                player.pendingPosition == nil && player.errorMessage == nil && player.timePos >= 5
+                player.pendingPosition == nil && player.errorMessage == nil && abs(player.timePos - 10) < 0.6 && player.verifiedSeekCount == verifyBefore + 1
             }
             player.setPaused(false)
+            player.testSeekLanding = 25
             player.seek(to: 22.5, exact: true)
             try await waitFor("HLS playing seek settles without 14s timeout", attempts: 200) {
-                player.pendingPosition == nil && player.errorMessage == nil && player.timePos >= 15
+                player.pendingPosition == nil && player.errorMessage == nil && (24.8...26.5).contains(player.timePos) && player.verifiedSeekCount == verifyBefore + 2
             }
+            player.testSeekLanding = nil
+            player.seek(to: 12.5)
+            try await waitFor("unmodified HLS seek") { player.pendingPosition == nil && abs(player.timePos - 12.5) < 0.8 }
+            var ends = 0
+            player.onEOFReached = { _ in ends += 1 }
+            player.seek(to: player.duration)
+            try await waitFor("seek to end") { player.isAtEOF && ends == 1 && player.pendingPosition == nil }
+            try await Task.sleep(nanoseconds: 200_000_000)
+            precondition(ends == 1)
             var earlyEOF = false
             player.onEOFReached = { sid in
                 guard !MPVController.isNaturalEnd(position: player.timePos, duration: player.duration, live: false) else { return }

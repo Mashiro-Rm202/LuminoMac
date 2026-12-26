@@ -11,12 +11,25 @@ private final class MockHTTP: URLProtocol {
         var status = 200
         var imageData: Data?
         switch url.path {
-        case "/image":
+        case "/image", "/large":
             Thread.sleep(forTimeInterval: 0.06)
             imageData = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
             body = ""
         case "/Users/u/Items/e1":
             body = #"{"Id":"e1","Name":"one","Type":"Episode","SeriesId":"series","ParentIndexNumber":1}"#
+        case "/Shows/paged/Episodes":
+            let offset = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "StartIndex" }?.value
+            if offset == "0" {
+                body = #"{"Items":[{"Id":"one","Name":"One","Type":"Episode"},{"Id":"two","Name":"Two","Type":"Episode"}],"TotalRecordCount":3}"#
+            } else {
+                precondition(offset == "2")
+                body = #"{"Items":[{"Id":"three","Name":"Three","Type":"Episode"}],"TotalRecordCount":3}"#
+            }
+        case "/Items/three/PlaybackInfo":
+            status = 405
+            body = "{}"
+        case "/Users/u/Items/three":
+            body = #"{"Id":"three","Name":"Three","Type":"Episode","MediaSources":[{"Id":"m","SupportsDirectPlay":true,"Container":"mp4"}]}"#
         case "/Shows/series/Episodes":
             precondition(url.query?.contains("SeasonId") != true)
             body = #"{"Items":[{"Id":"e1","Name":"one","Type":"Episode","ParentIndexNumber":1},{"Id":"e2","Name":"two","Type":"Episode","ParentIndexNumber":1},{"Id":"e2","Name":"two","Type":"Episode","ParentIndexNumber":1},{"Id":"e3","Name":"three","Type":"Episode","ParentIndexNumber":2}]}"#
@@ -51,7 +64,8 @@ private final class MockHTTP: URLProtocol {
             status = 503
             body = "{}"
         }
-        guard let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil) else { return }
+        guard let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil,
+            headerFields: url.path == "/large" ? ["Content-Length": "17825792"] : nil) else { return }
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: imageData ?? Data(body.utf8))
         client?.urlProtocolDidFinishLoading(self)
@@ -102,6 +116,29 @@ struct Regression {
                 precondition(result.history.first?.id == row.3 && attrs[.posixPermissions] as? Int == 0o600)
             }
         }
+        let incomplete = root.appendingPathComponent("incomplete")
+        try fm.createDirectory(at: incomplete, withIntermediateDirectories: true)
+        let partialURL = incomplete.appendingPathComponent("store.json")
+        let goodURL = incomplete.appendingPathComponent("store.backup.json")
+        let partialConfig = Data(#"{"schemaVersion":2,"preferences":{},"history":[]}"#.utf8)
+        try partialConfig.write(to: partialURL)
+        let blockedStore = AppStore(storageDirectory: incomplete, client: api)
+        precondition(blockedStore.isStoreWriteBlocked)
+        try blockedStore.flushSavesSync()
+        let unchanged = try Data(contentsOf: partialURL)
+        precondition(unchanged == partialConfig && !fm.fileExists(atPath: goodURL.path))
+        let complete = Data(#"{"schemaVersion":2,"preferences":{},"history":[{"id":"old"}],"servers":[{"baseURL":"https://media.test","userId":"u","accessToken":"fixture"}],"localFavorites":[],"recentSearches":["keep"]}"#.utf8)
+        try complete.write(to: goodURL)
+        blockedStore.retryLoadStore()
+        precondition(!blockedStore.isStoreWriteBlocked && blockedStore.history.isEmpty)
+        precondition(blockedStore.servers.count == 1 && blockedStore.recentSearches == ["keep"])
+        try blockedStore.flushSavesSync()
+        let archived = try fm.contentsOfDirectory(atPath: incomplete.path)
+        precondition(archived.contains { $0.hasPrefix("store.last-good.") })
+        let restoredBackup = try JSONDecoder().decode(PersistedStore.self, from: Data(contentsOf: goodURL))
+        precondition(restoredBackup.history.isEmpty && restoredBackup.servers.count == 1)
+        print("PASS missing sections protected, explicit empty history retained")
+
         let testDir = root.appendingPathComponent("serial")
         let store = AppStore(storageDirectory: testDir, client: api)
         for i in 0..<120 {
@@ -200,9 +237,40 @@ struct Regression {
         launch.playLocalFile(root.appendingPathComponent("local.mp4"))
         await work.value
         precondition(launch.activePlayback?.isLocal == true && !launch.isPreparingPlayback)
+        var otherUser = a
+        otherUser.userId = "other"
+        precondition(!a.hasSameHistoryOwner(as: otherUser))
+        otherUser = a
+        otherUser.baseURL = "https://another.test"
+        precondition(!a.hasSameHistoryOwner(as: otherUser))
+        let paged = try await api.fetchEpisodes(server: a, seriesId: "paged", seasonId: nil, lightweight: true)
+        precondition(paged.map(\.id) == ["one", "two", "three"])
+        let oldPlayback = try await api.resolvePlayback(server: a, item: paged[2])
+        precondition(oldPlayback.selectedSource.id == "m")
+        print("PASS account isolation, paged seasons and legacy playback fallback")
+        let probe = SearchSession()
+        probe.scope = .movies
+        probe.singleHasMore = true
+        probe.lastSearchedTerm = "old"
+        probe.query = "new"
+        probe.triggerSearch(server: a, immediate: false)
+        probe.loadMore(server: a)
+        precondition(!probe.isLoadingMore && probe.isSearching)
+        probe.clearQuery()
+        print("PASS pagination blocked while a new search is debouncing")
         let index = root.appendingPathComponent("images")
         let cache = LuminoImageCache(directory: index, session: session)
         if let url = URL(string: "https://media.test/image") {
+            let oversized = await cache.loadImage(url: url.deletingLastPathComponent().appendingPathComponent("large"))
+            precondition(oversized == nil)
+            let shared = Task { await cache.loadImage(url: url) }
+            let remaining = Task { await cache.loadImage(url: url) }
+            try await Task.sleep(nanoseconds: 8_000_000)
+            shared.cancel()
+            let cancelled = await shared.value
+            let kept = await remaining.value
+            precondition(cancelled == nil && kept != nil)
+            await cache.clearDiskCacheAsync()
             let old = Task { await cache.loadImage(url: url) }
             try await Task.sleep(nanoseconds: 12_000_000)
             await cache.clearDiskCacheAsync()

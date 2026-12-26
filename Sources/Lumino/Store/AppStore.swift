@@ -2,11 +2,12 @@ import Foundation
 import SwiftUI
 
 private enum StoreReadError: LocalizedError {
-    case unsupported, invalid, partialBackup
+    case unsupported, invalid, partialBackup, incomplete
     var errorDescription: String? {
         switch self {
         case .unsupported: return "配置版本不受支持，请使用对应版本的 Lumino 打开"
         case .invalid: return "配置中没有可识别的数据"
+        case .incomplete: return "配置缺少完整数据区，未找到可安全补齐的备份。请先保留并检查原文件。"
         case .partialBackup: return "备份中有损坏条目"
         }
     }
@@ -23,6 +24,20 @@ struct PersistedStore: Codable {
 
     // Non-encoded diagnostic counter for partial array recovery
     var droppedCorruptItemCount: Int = 0
+    var missingSections = Set<CodingKeys>()
+
+    // An explicit empty array is a user choice. Only recover absent sections.
+    mutating func restoreMissingSections(from backup: PersistedStore) {
+        if missingSections.contains(.servers) {
+            servers = backup.servers
+            activeServerId = backup.activeServerId
+        }
+        if missingSections.contains(.history) { history = backup.history }
+        if missingSections.contains(.localFavorites) { localFavorites = backup.localFavorites }
+        if missingSections.contains(.recentSearches) { recentSearches = backup.recentSearches }
+        if missingSections.contains(.preferences) { preferences = backup.preferences }
+        missingSections.removeAll()
+    }
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion, servers, activeServerId, preferences, history, localFavorites, recentSearches
@@ -54,6 +69,10 @@ struct PersistedStore: Codable {
             throw StoreReadError.invalid
         }
 
+        if schemaVersion == 2 {
+            let required: Set<CodingKeys> = [.servers, .preferences, .history, .localFavorites, .recentSearches]
+            missingSections = required.subtracting(c.allKeys)
+        }
         let decodedServers = c.contains(.servers) ? try c.decode(LossyArray<EmbyServer>.self, forKey: .servers) : LossyArray()
         servers = decodedServers.elements
 
@@ -313,10 +332,17 @@ final class AppStore: ObservableObject {
                 try preserveCopy(backupStoreURL, prefix: "store.invalid-backup")
                 backup = nil
             }
-            if let primary {
-                if primary.droppedCorruptItemCount > 0 {
+            if var primary {
+                if !primary.missingSections.isEmpty {
+                    guard let backup, backup.schemaVersion == 2, backup.missingSections.isEmpty,
+                          backup.droppedCorruptItemCount == 0 else { throw StoreReadError.incomplete }
                     let copy = try preserveCopy(storeURL, prefix: "store.partial")
-                    if let backup, backup.droppedCorruptItemCount == 0 {
+                    try preserveCopy(backupStoreURL, prefix: "store.last-good")
+                    primary.restoreMissingSections(from: backup)
+                    storeRecoveryMessage = "已从备份补齐缺失的配置区，原件保存在 \(copy)"
+                } else if primary.droppedCorruptItemCount > 0 {
+                    let copy = try preserveCopy(storeURL, prefix: "store.partial")
+                    if let backup, backup.missingSections.isEmpty, backup.droppedCorruptItemCount == 0 {
                         try preserveCopy(backupStoreURL, prefix: "store.last-good")
                     }
                     storeRecoveryMessage = "已修复或跳过 \(primary.droppedCorruptItemCount) 个异常字段或条目，原件保存在 \(copy)"
@@ -325,7 +351,7 @@ final class AppStore: ObservableObject {
                 }
                 applyDecodedStore(primary)
             } else if let backup {
-                if backup.droppedCorruptItemCount > 0 {
+                if !backup.missingSections.isEmpty || backup.droppedCorruptItemCount > 0 {
                     try preserveCopy(backupStoreURL, prefix: "store.partial-backup")
                     throw StoreReadError.partialBackup
                 }
@@ -412,13 +438,13 @@ final class AppStore: ObservableObject {
 
     // MARK: - Server management
 
-    func addOrUpdateServer(_ server: EmbyServer, makeActive: Bool = true) {
-        if let idx = servers.firstIndex(where: { $0.id == server.id }) {
+    func addOrUpdateServer(_ server: EmbyServer, makeActive: Bool = true, replacing oldID: UUID? = nil) {
+        if let idx = servers.firstIndex(where: { $0.id == (oldID ?? server.id) }) {
             servers[idx] = server
         } else {
             servers.append(server)
         }
-        if makeActive || activeServerId == nil || activeServerId == server.id {
+        if makeActive || activeServerId == nil || activeServerId == (oldID ?? server.id) {
             activeServerId = server.id
             clearCachedServerContent()
         }
@@ -473,6 +499,7 @@ final class AppStore: ObservableObject {
         favoritesRefreshVersion += 1
         homeRefreshTask?.cancel()
         homeRefreshTask = nil
+        isLoadingHome = false
         libraries = []
         resumeItems = []
         latestByLibrary = []
@@ -544,6 +571,7 @@ final class AppStore: ObservableObject {
         }
 
         isLoadingHome = true
+        defer { if version == homeRefreshVersion { isLoadingHome = false } }
         homeError = nil
 
         do {
@@ -556,46 +584,52 @@ final class AppStore: ObservableObject {
             let views = try await viewsTask
             guard isStillCurrent() else { return }
 
-            let resume = (try? await resumeTask) ?? []
-            let favs = try? await favTask
+            libraries = views
+            let resume = try? await resumeTask
             guard isStillCurrent() else { return }
-
-            var latestSections: [(EmbyLibraryViewItem, [EmbyMediaItem])] = []
-            var heroes: [EmbyMediaItem] = []
-
-            for lib in views.prefix(6) {
-                guard isStillCurrent() else { return }
-                if let items = try? await client.fetchLatestItems(server: server, parentId: lib.id, limit: 18), !items.isEmpty {
-                    latestSections.append((lib, items))
-                    for item in items where item.backdropImageTag != nil || item.primaryImageTag != nil {
-                        if heroes.count < 8 && !heroes.contains(where: { $0.id == item.id }) {
-                            heroes.append(item)
-                        }
-                    }
+            if let resume { resumeItems = resume }
+            let sections = Array(views.prefix(6))
+            let api = client
+            var results = Array(repeating: [EmbyMediaItem](), count: sections.count)
+            func collect(_ index: Int, _ items: [EmbyMediaItem]) {
+                results[index] = items
+                if latestByLibrary.isEmpty && !items.isEmpty {
+                    latestByLibrary = [(sections[index], items)]
                 }
             }
-
+            await withTaskGroup(of: (Int, [EmbyMediaItem]).self) { group in
+                for (index, library) in sections.enumerated() {
+                    if index >= 3, let (i, items) = await group.next() {
+                        guard isStillCurrent() else { group.cancelAll(); return }
+                        collect(i, items)
+                    }
+                    guard isStillCurrent() else { group.cancelAll(); return }
+                    group.addTask {
+                        let items = try? await api.fetchLatestItems(server: server, parentId: library.id, limit: 18)
+                        return (index, items ?? [])
+                    }
+                }
+                for await (i, items) in group {
+                    guard isStillCurrent() else { group.cancelAll(); return }
+                    collect(i, items)
+                }
+            }
             guard isStillCurrent() else { return }
-
-            if heroes.isEmpty {
-                heroes = Array(resume.prefix(5))
+            latestByLibrary = sections.indices.compactMap { i in
+                results[i].isEmpty ? nil : (sections[i], results[i])
             }
-
-            // Commit assembled state atomically
-            self.libraries = views
-            self.resumeItems = resume
-            if favoritesRefreshVersion == favoriteVersion, let favs { self.favoriteItems = favs }
-            self.latestByLibrary = latestSections
-            self.heroItems = heroes
-            self.isLoadingHome = false
-        } catch is CancellationError {
-            if isStillCurrent() {
-                self.isLoadingHome = false
+            var heroes: [EmbyMediaItem] = []
+            for item in results.joined() where item.backdropImageTag != nil || item.primaryImageTag != nil {
+                if !heroes.contains(where: { $0.id == item.id }) { heroes.append(item) }
+                if heroes.count == 8 { break }
             }
+            heroItems = heroes.isEmpty ? Array(resumeItems.prefix(5)) : heroes
+            let favs = try? await favTask
+            guard isStillCurrent() else { return }
+            if favoritesRefreshVersion == favoriteVersion, let favs { favoriteItems = favs }
         } catch {
-            guard isStillCurrent() else { return }
-            self.homeError = error.localizedDescription
-            self.isLoadingHome = false
+            guard isStillCurrent(), !(error is CancellationError) else { return }
+            homeError = error.localizedDescription
         }
     }
 
@@ -645,7 +679,8 @@ final class AppStore: ObservableObject {
         do {
             let item = try await client.fetchItemDetail(server: server, itemId: itemId)
             guard intent == launchVersion, !Task.isCancelled else { return }
-            await playEmbyItem(item, server: server, startAtOverride: entry.isCompleted ? 0 : entry.positionSeconds)
+            let start = EmbyResumePolicy.effectiveStartPosition(item: item, localHistoryEntry: entry)
+            await playEmbyItem(item, server: server, startAtOverride: start)
         } catch {
             guard intent == launchVersion, !Task.isCancelled else { return }
             showToast("无法续播：\(error.localizedDescription)")

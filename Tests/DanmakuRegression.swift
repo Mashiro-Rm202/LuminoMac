@@ -246,7 +246,7 @@ enum DanmakuRegression {
         // 2. Same-origin static seed matchKey & resume-aware preview budget
         let origin = URL(string: "https://media.example.com")!
         let uPreview = URL(string: "https://media.example.com/Videos/e5/stream.mkv?MediaSourceId=s1&Static=true&PlaySessionId=aaa&api_key=tok1")!
-        let uFormal = URL(string: "https://media.example.com/Videos/e5/stream.mkv?api_key=tok1&PlaySessionId=bbb&Static=true&MediaSourceId=s1")!
+        let uFormal = URL(string: "https://media.example.com/Videos/e5/stream.mkv?MediaSourceId=s1&Static=true&PlaySessionId=bbb&api_key=tok1")!
         let uOtherSource = URL(string: "https://media.example.com/Videos/e5/stream.mkv?MediaSourceId=s2&Static=true&PlaySessionId=bbb&api_key=tok1")!
         let uOtherAccount = URL(string: "https://media.example.com/Videos/e5/stream.mkv?MediaSourceId=s1&Static=true&PlaySessionId=bbb&api_key=tok2")!
         let uDupQuery1 = URL(string: "https://media.example.com/Videos/e5/stream.mkv?MediaSourceId=s1&tag=a&tag=b&PlaySessionId=1&api_key=tok1")!
@@ -259,7 +259,21 @@ enum DanmakuRegression {
         let kDup1 = RangeStream.sameOriginStaticMatchKey(for: uDupQuery1, serverOrigin: origin, itemId: "e5", mediaSourceId: "s1", isTranscoding: false)
         let kDup2 = RangeStream.sameOriginStaticMatchKey(for: uDupQuery2, serverOrigin: origin, itemId: "e5", mediaSourceId: "s1", isTranscoding: false)
         precondition(k1 != nil && k1 == k2)
+        func key(_ extra: String) -> String? {
+            let u = URL(string: uPreview.absoluteString + extra)!
+            return RangeStream.sameOriginStaticMatchKey(for: u, serverOrigin: origin, itemId: "e5", mediaSourceId: "s1", isTranscoding: false)
+        }
+        precondition(key("&tag=a&tag=b") != key("&tag=b&tag=a"))
+        precondition(key("&flag") != key("&flag="))
+        precondition(key("&tag=X") != key("&Tag=X"))
+        precondition(key("&PlaySessionId=other") != k1)
         precondition(kOtherSrc != k1 && kOtherAcc != k1 && kDup1 != kDup2)
+        func signedKey(_ url: URL) -> String? {
+            RangeStream.previewMatchKey(for: url, serverOrigin: origin, itemId: "e5",
+                                        mediaSourceId: "s1", isTranscoding: false)
+        }
+        precondition(signedKey(uExternal) != nil)
+        precondition(signedKey(uExternal) != signedKey(uExternal.appending(queryItems: [URLQueryItem(name: "PlaySessionId", value: "2")])))
         precondition(RangeStream.sameOriginStaticMatchKey(for: uExternal, serverOrigin: origin, itemId: "e5", mediaSourceId: "s1", isTranscoding: false) == nil)
         precondition(RangeStream.sameOriginStaticMatchKey(for: uPreview, serverOrigin: origin, itemId: "e5", mediaSourceId: "s1", isTranscoding: true) == nil)
         precondition(RangeStream.Preview.byteBudget(bitrate: 20_000_000, size: nil, duration: 1800, startPosition: 600) == RangeStream.firstPage)
@@ -269,7 +283,7 @@ enum DanmakuRegression {
         let serverA = UUID()
         let serverB = UUID()
         precondition(EmbyResumePolicy.sessionKey(serverId: serverA, itemId: "e5") != EmbyResumePolicy.sessionKey(serverId: serverB, itemId: "e5"))
-        func makeResumeItem(posSeconds: Double, durSeconds: Double = 1800, mediaSources: [EmbyMediaSource] = []) -> EmbyMediaItem {
+        func makeResumeItem(posSeconds: Double, played: Bool = false, durSeconds: Double = 1800, mediaSources: [EmbyMediaSource] = []) -> EmbyMediaItem {
             EmbyMediaItem(
                 id: "e5", serverId: serverA, name: "Ep 5", originalTitle: nil, type: "Episode",
                 overview: nil, productionYear: nil, premiereDate: nil, dateCreated: nil,
@@ -278,7 +292,7 @@ enum DanmakuRegression {
                 seriesId: "s", seriesName: "Show", seasonId: "sea", seasonName: "S1",
                 parentIndexNumber: 1, indexNumber: 5,
                 playbackPositionTicks: Int64(posSeconds * 10_000_000),
-                isPlayed: false, isFavorite: false, primaryImageTag: nil, backdropImageTag: nil,
+                isPlayed: played, isFavorite: false, primaryImageTag: nil, backdropImageTag: nil,
                 parentBackdropItemId: nil, parentBackdropImageTag: nil, mediaSources: mediaSources, localFilePath: nil
             )
         }
@@ -302,6 +316,16 @@ enum DanmakuRegression {
         // Server 0 falls back to non-completed local history
         let ep5ServerZero = makeResumeItem(posSeconds: 0)
         precondition(EmbyResumePolicy.effectiveStartPosition(explicitStart: nil, sessionConfirmedPosition: nil, item: ep5ServerZero, localHistoryEntry: localStale) == 900)
+
+        let completedElsewhere = makeResumeItem(posSeconds: 0, played: true)
+        precondition(EmbyResumePolicy.effectiveStartPosition(item: completedElsewhere, localHistoryEntry: localStale) == 0)
+        precondition(EmbyResumePolicy.effectiveStartPosition(sessionConfirmedPosition: 80, item: completedElsewhere, localHistoryEntry: localStale) == 80)
+        precondition(EmbyResumePolicy.effectiveStartPosition(item: makeResumeItem(posSeconds: 90, played: true), localHistoryEntry: localStale) == 90)
+        var hidden = DanmakuSmoothClock()
+        hidden.sync(mediaTime: 2, isPlaying: true, isBuffering: false, speed: 1, wallTime: 100)
+        hidden.sync(mediaTime: 202, isPlaying: false, isBuffering: false, speed: 1, wallTime: 300)
+        hidden.realignWhenHidden(at: 301)
+        precondition(hidden.sample(at: 302) == 202)
 
         // 4. Subtitle extension inference & stable tie-breaking
         precondition(EmbyClient.subtitleFileExtension(deliveryURL: URL(string: "https://media.test/Subtitles/1/Stream.vtt")!, codec: "subrip") == "vtt")
@@ -386,6 +410,130 @@ enum DanmakuRegression {
             regexPatterns: []
         )
         precondition(allBlocked.isEmpty)
-        print("PASS Round 15 seek verify, PlaySessionId matchKey, resume policy, subtitle tie-break, bitrate, season fallback & registry lifecycle")
+
+        // 9. Non-linear playback speed slider scale & fixed-width label invariants
+        precondition(PlaybackSpeedScale.fraction(for: 0.25) == 0.0)
+        precondition(abs(PlaybackSpeedScale.fraction(for: 2.0) - 0.80) < 1e-9)
+        precondition(PlaybackSpeedScale.fraction(for: 4.0) == 1.0)
+        var prevFrac = -1.0
+        for step in 5...40 { // 0.25 ... 2.00 in 0.05 increments
+            let speed = Double(step) * 0.05
+            let frac = PlaybackSpeedScale.fraction(for: speed)
+            precondition(frac > prevFrac, "fraction must be strictly increasing")
+            prevFrac = frac
+            precondition(abs(PlaybackSpeedScale.speed(fromFraction: frac) - speed) < 1e-9, "round-trip failed at \(speed)")
+            precondition(PlaybackSpeedScale.fixedLabel(speed).count == 5, "fixedLabel must stay 5 chars at \(speed)")
+        }
+        for step in 21...40 { // 2.10 ... 4.00 in 0.10 increments
+            let speed = Double(step) * 0.10
+            let frac = PlaybackSpeedScale.fraction(for: speed)
+            precondition(frac > prevFrac)
+            prevFrac = frac
+            precondition(abs(PlaybackSpeedScale.speed(fromFraction: frac) - speed) < 1e-9, "round-trip failed at \(speed)")
+            precondition(PlaybackSpeedScale.fixedLabel(speed).count == 5)
+        }
+        precondition(PlaybackSpeedScale.fixedLabel(1.0) == "1.00×")
+        precondition(PlaybackSpeedScale.fixedLabel(1.05) == "1.05×")
+        precondition(PlaybackSpeedScale.fixedLabel(1.5) == "1.50×")
+        precondition(PlaybackSpeedScale.presetLabel(1.0) == "1×")
+        precondition(PlaybackSpeedScale.presetLabel(1.25) == "1.25×")
+        precondition(PlaybackSpeedScale.stepped(from: 1.0, delta: 0.05) == 1.05)
+        precondition(PlaybackSpeedScale.stepped(from: 1.05, delta: -0.05) == 1.0)
+        precondition(PlaybackSpeedScale.stepped(from: 0.25, delta: -0.05) == 0.25)
+        precondition(PlaybackSpeedScale.stepped(from: 4.0, delta: 0.05) == 4.0)
+        precondition(PlaybackSpeedScale.stepped(from: 1.23, delta: 0.05) == 1.30)
+        precondition(PlaybackSpeedScale.stepped(from: 1.23, delta: -0.05) == 1.20)
+
+        // 10. DanmakuSmoothClock speed-change, high-speed delivery lag, and post-seek A/V settle (zero teleport / zero freeze)
+        do {
+            // 10a. Speed ramp 1.0x -> 2.5x with stale mediaTime on speed-only updates must never freeze or jump
+            var c = DanmakuSmoothClock()
+            var wall = 200.0
+            var realMedia = 20.0
+            var spd = 1.0
+            var lastPubWall = wall
+            var lastPubMedia = realMedia
+            let frameDt = 1.0 / 60.0
+            c.sync(mediaTime: realMedia, isPlaying: true, isBuffering: false, speed: spd, wallTime: wall, mediaWallTime: wall, timelineID: 1)
+            var lastDisp = c.sample(at: wall + frameDt)
+            for frame in 1...180 {
+                wall += frameDt
+                realMedia += frameDt * spd
+                if frame >= 20 && frame <= 80 && frame % 4 == 0 {
+                    spd += 0.1
+                    // Speed-only update with stale lastPubMedia
+                    c.sync(mediaTime: lastPubMedia, isPlaying: true, isBuffering: false, speed: spd, wallTime: wall, timelineID: 1)
+                }
+                if wall - lastPubWall >= 0.12 {
+                    lastPubWall = wall
+                    let captureWall = wall - 0.020
+                    lastPubMedia = realMedia - 0.020 * spd
+                    c.sync(mediaTime: lastPubMedia, isPlaying: true, isBuffering: false, speed: spd, wallTime: wall, mediaWallTime: captureWall, timelineID: 1)
+                }
+                let disp = c.sample(at: wall + frameDt)
+                let delta = disp - lastDisp
+                let expected = frameDt * spd
+                precondition(delta >= expected * 0.25, "danmaku froze during speed ramp at frame \(frame): delta=\(delta)")
+                precondition(delta <= max(0.05, expected * 1.6), "danmaku jumped during speed ramp at frame \(frame): delta=\(delta)")
+                lastDisp = disp
+            }
+
+            // 10b. Speed switch 3.0x -> 1.0x with +0.55s libmpv audio-flush jump must glide smoothly without teleporting
+            var c2 = DanmakuSmoothClock()
+            var w2 = 300.0
+            c2.sync(mediaTime: 50.0, isPlaying: true, isBuffering: false, speed: 1.0, wallTime: w2, mediaWallTime: w2, timelineID: 2)
+            var prev2 = c2.sample(at: w2)
+            w2 += frameDt
+            var m2 = 50.56
+            var lastSync2 = w2
+            // Audio flush jumps mediaTime ahead by +0.55s on same timelineID
+            c2.sync(mediaTime: m2, isPlaying: true, isBuffering: false, speed: 1.0, wallTime: w2, mediaWallTime: w2, timelineID: 2)
+            for _ in 1...120 {
+                let d = c2.sample(at: w2)
+                precondition(d >= prev2)
+                precondition(d - prev2 <= frameDt * 1.50, "danmaku teleported on +0.55s settle: \(d - prev2)")
+                prev2 = d
+                w2 += frameDt
+                m2 += frameDt
+                if w2 - lastSync2 >= 0.18 {
+                    lastSync2 = w2
+                    c2.sync(mediaTime: m2, isPlaying: true, isBuffering: false, speed: 1.0, wallTime: w2, mediaWallTime: w2, timelineID: 2)
+                }
+            }
+            // Should have smoothly caught up close to target within 2 seconds
+            precondition(abs(prev2 - (m2 - frameDt)) < 0.18, "danmaku failed to converge smoothly: \(prev2) vs \(m2 - frameDt)")
+
+            // 10c. Steady 3.0x & 4.0x with 20ms dispatch latency + targetTimestamp: zero freezes and zero jumps
+            for fastSpeed in [2.0, 3.0, 4.0] {
+                var cf = DanmakuSmoothClock()
+                var wf = 400.0
+                var mf = 10.0
+                var pubW = wf
+                cf.sync(mediaTime: mf, isPlaying: true, isBuffering: false, speed: fastSpeed, wallTime: wf, mediaWallTime: wf, timelineID: 3)
+                var prevF = cf.sample(at: wf + frameDt)
+                for _ in 1...240 {
+                    wf += frameDt
+                    mf += frameDt * fastSpeed
+                    if wf - pubW >= 0.10 {
+                        pubW = wf
+                        let capW = wf - 0.020
+                        cf.sync(mediaTime: mf - 0.020 * fastSpeed, isPlaying: true, isBuffering: false, speed: fastSpeed, wallTime: wf, mediaWallTime: capW, timelineID: 3)
+                    }
+                    let d = cf.sample(at: wf + frameDt)
+                    let delta = d - prevF
+                    let exp = frameDt * fastSpeed
+                    precondition(delta >= exp * 0.70 && delta <= exp * 1.45, "unstable clock at \(fastSpeed)x: delta=\(delta) exp=\(exp)")
+                    prevF = d
+                }
+            }
+
+            // 10d. realignWhenHidden advances clock cleanly after an empty danmaku gap
+            var ch = DanmakuSmoothClock()
+            ch.sync(mediaTime: 10.0, isPlaying: true, isBuffering: false, speed: 1.0, wallTime: 500.0, timelineID: 4)
+            ch.sync(mediaTime: 25.0, isPlaying: true, isBuffering: false, speed: 1.0, wallTime: 515.0, timelineID: 4)
+            ch.realignWhenHidden(at: 515.05)
+            precondition(abs(ch.displayMediaTime - 25.05) < 1e-6)
+        }
+        print("PASS Round 15+ seek verify, PlaySessionId matchKey, resume policy, subtitle tie-break, bitrate, season fallback, registry lifecycle, speed scale & smooth danmaku clock")
     }
 }

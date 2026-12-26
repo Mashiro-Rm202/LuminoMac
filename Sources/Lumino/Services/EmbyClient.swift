@@ -606,16 +606,16 @@ final class EmbyClient {
         // list via the parent folder but omit it on Shows/{id}/Episodes.
         if let season, !season.isEmpty {
             PlaybackLogger.shared.record(level: "info", category: "episodes", message: "trying season folder")
-            let json = try await requestJSON(
-                base: server.activeURL, path: "/Users/\(server.userId)/Items",
+            let folder = try await episodePages(
+                server: server, path: "/Users/\(server.userId)/Items",
                 query: [
                     URLQueryItem(name: "ParentId", value: season),
                     URLQueryItem(name: "IncludeItemTypes", value: "Episode"),
                     URLQueryItem(name: "SortBy", value: "ParentIndexNumber,IndexNumber,SortName"),
                     URLQueryItem(name: "SortOrder", value: "Ascending"),
                     URLQueryItem(name: "Fields", value: "UserData")
-                ], token: server.accessToken, allowInsecureTLS: server.allowInsecureTLS, timeout: 5)
-            let alternate = siblings(parseItemsArray(from: json, serverId: server.id))
+                ], timeout: 5)
+            let alternate = siblings(folder)
             if !alternate.isEmpty { return alternate }
         }
         if let primaryError, primary.isEmpty { throw primaryError }
@@ -624,17 +624,43 @@ final class EmbyClient {
     }
 
     func fetchEpisodes(server: EmbyServer, seriesId: String, seasonId: String?, lightweight: Bool = false) async throws -> [EmbyMediaItem] {
-        let json = try await requestJSON(
-            base: server.activeURL,
-            path: "/Shows/\(seriesId)/Episodes",
+        try await episodePages(
+            server: server, path: "/Shows/\(seriesId)/Episodes",
             query: [
                 URLQueryItem(name: "UserId", value: server.userId),
                 URLQueryItem(name: "Fields", value: lightweight ? "UserData" : "Overview,MediaSources,UserData")
             ] + (seasonId.flatMap { $0.isEmpty ? nil : [URLQueryItem(name: "SeasonId", value: $0)] } ?? []),
-            token: server.accessToken,
-            allowInsecureTLS: server.allowInsecureTLS, timeout: lightweight ? 6 : nil
+            timeout: lightweight ? 6 : nil
         )
-        return parseItemsArray(from: json, serverId: server.id)
+    }
+
+    // Follow the server's raw row count even when it caps Limit or returns duplicate items.
+    private func episodePages(server: EmbyServer, path: String, query: [URLQueryItem],
+                              timeout: TimeInterval?) async throws -> [EmbyMediaItem] {
+        let limit = 200
+        var offset = 0
+        var seen = Set<String>()
+        var episodes = [EmbyMediaItem]()
+        while true {
+            try Task.checkCancellation()
+            let json = try await requestJSON(
+                base: server.activeURL, path: path, query: query + [
+                    URLQueryItem(name: "StartIndex", value: String(offset)),
+                    URLQueryItem(name: "Limit", value: String(limit))
+                ], token: server.accessToken, allowInsecureTLS: server.allowInsecureTLS, timeout: timeout)
+            let page = try mediaPage(json, serverId: server.id, start: offset, limit: limit)
+            let before = episodes.count
+            episodes.append(contentsOf: page.items.filter { seen.insert($0.id).inserted })
+            guard page.hasMore else {
+                if page.nextOffset < page.totalCount { throw EmbyClientError.decodingError("剧集列表不完整") }
+                return episodes
+            }
+            // Do not spin forever on servers ignoring StartIndex.
+            guard page.nextOffset > offset, episodes.count > before else {
+                throw EmbyClientError.decodingError("服务器未返回后续剧集")
+            }
+            offset = page.nextOffset
+        }
     }
 
     func fetchNextUp(server: EmbyServer, seriesId: String) async throws -> [EmbyMediaItem] {
@@ -817,8 +843,14 @@ final class EmbyClient {
             sources = rawSources.compactMap(parseMediaSource)
         } catch EmbyClientError.httpError(let status, _) where [405, 501].contains(status) {
             // Older servers explicitly lacking this endpoint only.
-            guard !item.mediaSources.isEmpty else { throw EmbyClientError.noPlayableStream }
-            sources = item.mediaSources
+            try Task.checkCancellation()
+            if item.mediaSources.isEmpty {
+                let detail = try await fetchItemDetail(server: server, itemId: item.id, timeout: 6)
+                guard detail.id == item.id else { throw EmbyClientError.noPlayableStream }
+                sources = detail.mediaSources
+            } else {
+                sources = item.mediaSources
+            }
         } catch URLError.cancelled {
             throw CancellationError()
         }

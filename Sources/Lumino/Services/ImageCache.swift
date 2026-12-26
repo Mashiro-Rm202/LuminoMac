@@ -55,6 +55,81 @@ final class OriginPolicy: NSObject, URLSessionTaskDelegate, Sendable {
     }
 }
 
+// The session serializes callbacks for this one task. Reject oversized bodies
+// even when Content-Length is absent or the server expands compressed data.
+private final class ImageTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    static let maximumBytes = 16 * 1024 * 1024
+    private let policy: OriginPolicy
+    private var data = Data()
+    private var accepted = false
+    private var completion: CheckedContinuation<Data?, Never>?
+    private let startLock = NSLock()
+    private var started = false
+
+    init(_ policy: OriginPolicy) { self.policy = policy }
+
+    func fetch(_ request: URLRequest, in session: URLSession) async -> Data? {
+        let task = session.dataTask(with: request)
+        task.delegate = self
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                startLock.withLock {
+                    completion = continuation
+                    started = true
+                    if Task.isCancelled { task.cancel() } else { task.resume() }
+                }
+            }
+        } onCancel: {
+            if self.startLock.withLock({ self.started }) { task.cancel() }
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        policy.urlSession(session, task: task, didReceive: challenge, completionHandler: completionHandler)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(policy.redirected(request, from: response.url))
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        accepted = (200..<300).contains((response as? HTTPURLResponse)?.statusCode ?? 0)
+            && response.expectedContentLength <= Int64(Self.maximumBytes)
+        completionHandler(accepted ? .allow : .cancel)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
+        guard accepted, chunk.count <= Self.maximumBytes - data.count else {
+            accepted = false
+            dataTask.cancel()
+            return
+        }
+        data.append(chunk)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        completion?.resume(returning: error == nil && accepted ? data : nil)
+        completion = nil
+    }
+}
+
+private actor ImageSlots {
+    private var free = 4
+    private var pending: [CheckedContinuation<Void, Never>] = []
+
+    func enter() async {
+        if free > 0 { free -= 1; return }
+        await withCheckedContinuation { pending.append($0) }
+    }
+
+    func leave() {
+        if pending.isEmpty { free += 1 } else { pending.removeFirst().resume() }
+    }
+}
+
 final class LuminoImageCache: @unchecked Sendable {
     static let shared = LuminoImageCache()
 
@@ -65,7 +140,9 @@ final class LuminoImageCache: @unchecked Sendable {
     private let ioQueue = DispatchQueue(label: "com.lumino.imagecache.io", qos: .utility)
     private let decodeQueue = DispatchQueue(label: "com.lumino.imagecache.decode", qos: .userInitiated, attributes: .concurrent)
 
+    private let slots = ImageSlots()
     private struct Flight {
+        var users = 1
         let id: UUID
         let task: Task<NSImage?, Never>
     }
@@ -116,9 +193,12 @@ final class LuminoImageCache: @unchecked Sendable {
         let fileName = Self.hashKey(url.absoluteString)
         let diskURL = diskDirectory.appendingPathComponent(fileName)
 
-        let existingTask: Task<NSImage?, Never>? = lock.withLock {
+        let flight: Flight? = lock.withLock {
             guard cacheGeneration == startGeneration, !Task.isCancelled else { return nil }
-            if let running = inFlight[memKey] { return running.task }
+            if inFlight[memKey] != nil {
+                inFlight[memKey]?.users += 1
+                return inFlight[memKey]
+            }
             let gen = startGeneration
             let flightID = UUID()
             let session = standardSession
@@ -127,6 +207,10 @@ final class LuminoImageCache: @unchecked Sendable {
                     self?.removeInFlight(key: memKey, id: flightID)
                 }
                 guard let self, !Task.isCancelled else { return nil }
+                let slots = self.slots
+                await slots.enter()
+                defer { Task { await slots.leave() } }
+                guard !Task.isCancelled else { return nil }
                 if let image = await self.readCached(diskURL, key: memKey, pixels: maxPixelSize, generation: gen) {
                     return image
                 }
@@ -136,12 +220,8 @@ final class LuminoImageCache: @unchecked Sendable {
                 for (k, v) in headers {
                     req.setValue(v, forHTTPHeaderField: k)
                 }
-                guard let (data, resp) = try? await session.data(for: req, delegate: OriginPolicy(url, allowSelfSigned: allowInsecureTLS, allowsPublicRedirect: true)),
-                      let http = resp as? HTTPURLResponse,
-                      (200..<300).contains(http.statusCode),
-                      !Task.isCancelled else {
-                    return nil
-                }
+                let transfer = ImageTransfer(OriginPolicy(url, allowSelfSigned: allowInsecureTLS, allowsPublicRedirect: true))
+                guard let data = await transfer.fetch(req, in: session), !Task.isCancelled else { return nil }
                 let decodeQ = self.decodeQueue
                 let decoded: (image: NSImage, cost: Int)? = await withCheckedContinuation { cont in
                     decodeQ.async {
@@ -171,10 +251,22 @@ final class LuminoImageCache: @unchecked Sendable {
                 return decoded.image
             }
             inFlight[memKey] = Flight(id: flightID, task: task)
-            return task
+            return inFlight[memKey]
         }
-
-        return await existingTask?.value
+        guard let flight else { return nil }
+        return await withTaskCancellationHandler {
+            let image = await flight.task.value
+            return Task.isCancelled ? nil : image
+        } onCancel: {
+            let last = self.lock.withLock {
+                guard self.inFlight[memKey]?.id == flight.id else { return false }
+                self.inFlight[memKey]?.users -= 1
+                guard self.inFlight[memKey]?.users == 0 else { return false }
+                self.inFlight.removeValue(forKey: memKey)
+                return true
+            }
+            if last { flight.task.cancel() }
+        }
     }
 
     // Disk lookup and decode share the same flight as the network miss.
@@ -182,6 +274,8 @@ final class LuminoImageCache: @unchecked Sendable {
         let decoded: (image: NSImage, cost: Int)? = await withCheckedContinuation { continuation in
             ioQueue.async {
                 guard self.lock.withLock({ self.cacheGeneration == generation }),
+                      let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                      size <= ImageTransfer.maximumBytes,
                       let data = try? Data(contentsOf: url) else {
                     continuation.resume(returning: nil)
                     return

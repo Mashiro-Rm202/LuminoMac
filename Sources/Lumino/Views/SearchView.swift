@@ -120,6 +120,7 @@ final class SearchSession: ObservableObject {
     @Published var loadMoreErrorText: String? = nil
     @Published var lastSearchedTerm: String = ""
 
+    private var queryVersion: UInt64 = 0
     private var searchTask: Task<Void, Never>?
     private var loadMoreTask: Task<Void, Never>?
     private var skipNextDebounceQuery: String?
@@ -180,6 +181,7 @@ final class SearchSession: ObservableObject {
     }
 
     private func clearResults() {
+        queryVersion &+= 1
         rawSeriesItems = []
         rawMovieItems = []
         rawCollectionItems = []
@@ -215,6 +217,9 @@ final class SearchSession: ObservableObject {
     }
 
     func triggerSearch(server: EmbyServer?, immediate: Bool) {
+        queryVersion &+= 1
+        let version = queryVersion
+        isLoadingMore = false
         searchTask?.cancel()
         loadMoreTask?.cancel()
 
@@ -229,14 +234,15 @@ final class SearchSession: ObservableObject {
         let activeSort = sortOption
         let activeLibrary = selectedLibraryId
 
+        // Gate pagination immediately, including during the debounce interval.
+        isSearching = true
         searchTask = Task { [weak self] in
             guard let self else { return }
             if !immediate {
                 try? await Task.sleep(nanoseconds: 320_000_000)
             }
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, version == self.queryVersion else { return }
 
-            self.isSearching = true
             self.isLoadingMore = false
             self.errorText = nil
             self.partialWarningText = nil
@@ -275,7 +281,7 @@ final class SearchSession: ObservableObject {
                 )
 
                 let (sOutcome, mOutcome, bOutcome) = await (seriesRes, movieRes, boxSetRes)
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, version == self.queryVersion else { return }
 
                 var failedBuckets: [String] = []
                 var firstErrorMessage: String? = nil
@@ -346,7 +352,7 @@ final class SearchSession: ObservableObject {
                         startIndex: 0,
                         limit: 24
                     )
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, version == self.queryVersion else { return }
                     if case .success(let res) = epOutcome {
                         fbEpItems = res.items
                         fbEpTotal = max(res.totalCount, res.items.count)
@@ -396,7 +402,7 @@ final class SearchSession: ObservableObject {
                     startIndex: 0,
                     limit: pageSize
                 )
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, version == self.queryVersion else { return }
 
                 switch outcome {
                 case .success(let res):
@@ -424,7 +430,8 @@ final class SearchSession: ObservableObject {
     func loadMore(server: EmbyServer) {
         guard scope != .all, !isSearching, !isLoadingMore, singleHasMore else { return }
         let term = lastSearchedTerm.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !term.isEmpty else { return }
+        guard !term.isEmpty, term == query.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
+        let version = queryVersion
 
         let activeScope = scope
         let activeSort = sortOption
@@ -447,7 +454,7 @@ final class SearchSession: ObservableObject {
                 startIndex: start,
                 limit: pageSize
             )
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, version == self.queryVersion else { return }
             switch outcome {
             case .success(let res):
                 var existingIds = Set(self.rawSingleItems.map(\.id))

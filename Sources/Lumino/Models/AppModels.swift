@@ -247,6 +247,12 @@ struct EmbyServer: Identifiable, Codable, Hashable {
         addedAt = c.decodeLossy(Date.self, forKey: .addedAt, default: Date())
     }
 
+    func hasSameHistoryOwner(as other: EmbyServer) -> Bool {
+        guard !userId.isEmpty, userId == other.userId else { return false }
+        if !serverId.isEmpty && !other.serverId.isEmpty { return serverId == other.serverId }
+        return Self.normalizeURL(baseURL) == Self.normalizeURL(other.baseURL)
+    }
+
     var allURLs: [String] {
         var list = [Self.normalizeURL(baseURL)]
         for url in backupURLs {
@@ -813,7 +819,7 @@ struct PlaybackRequest: Identifiable, Equatable {
 /// 3. Server-reported progress on `item` (preserves newer cross-device progress on fresh launch)
 /// 4. Local watch history fallback when the server reported no progress
 enum LuminoVersion {
-    static let fallback = "1.5.0"
+    static let fallback = "1.5.1"
     static var current: String {
         (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)
             .flatMap { $0.isEmpty ? nil : $0 } ?? fallback
@@ -843,6 +849,8 @@ enum EmbyResumePolicy {
         let rawStart: Double
         if item.progressFraction > 0.01 {
             rawStart = item.playbackPositionSeconds
+        } else if item.isPlayed && item.playbackPositionSeconds == 0 {
+            return 0
         } else if let local = localHistoryEntry, !local.isCompleted, local.progress > 0.01 {
             rawStart = local.positionSeconds
         } else {
@@ -879,6 +887,58 @@ enum SubtitleLanguagePreference: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+enum PlaybackSpeedScale {
+    static let minSpeed: Double = 0.25
+    static let maxSpeed: Double = 4.0
+    static let fineCutoffSpeed: Double = 2.0
+    /// 80% of slider track covers the high-frequency 0.25x–2.00x range (~5.5 pt per 0.05x step),
+    /// while 2.00x–4.00x uses the remaining 20%.
+    static let fineTrackFraction: Double = 0.80
+    static let fineStep: Double = 0.05
+    static let coarseDragStep: Double = 0.10
+
+    static func fraction(for speed: Double) -> Double {
+        guard speed.isFinite else { return fraction(for: 1.0) }
+        let clamped = min(maxSpeed, max(minSpeed, speed))
+        if clamped <= fineCutoffSpeed {
+            return (clamped - minSpeed) / (fineCutoffSpeed - minSpeed) * fineTrackFraction
+        }
+        return fineTrackFraction + (clamped - fineCutoffSpeed) / (maxSpeed - fineCutoffSpeed) * (1.0 - fineTrackFraction)
+    }
+
+    static func speed(fromFraction fraction: Double) -> Double {
+        guard fraction.isFinite else { return 1.0 }
+        let f = min(1.0, max(0.0, fraction))
+        let raw: Double
+        let step: Double
+        if f <= fineTrackFraction {
+            raw = minSpeed + (f / fineTrackFraction) * (fineCutoffSpeed - minSpeed)
+            step = fineStep
+        } else {
+            raw = fineCutoffSpeed + ((f - fineTrackFraction) / (1.0 - fineTrackFraction)) * (maxSpeed - fineCutoffSpeed)
+            step = coarseDragStep
+        }
+        let snapped = (raw / step).rounded() * step
+        return min(maxSpeed, max(minSpeed, (snapped * 100).rounded() / 100))
+    }
+
+    static func stepped(from current: Double, delta: Double) -> Double {
+        guard current.isFinite, delta.isFinite else { return 1.0 }
+        let next = ((current + delta) / fineStep).rounded() * fineStep
+        return min(maxSpeed, max(minSpeed, (next * 100).rounded() / 100))
+    }
+
+    static func fixedLabel(_ speed: Double) -> String {
+        let safe = speed.isFinite ? min(maxSpeed, max(minSpeed, speed)) : 1.0
+        return String(format: "%.2f×", safe)
+    }
+
+    static func presetLabel(_ speed: Double) -> String {
+        let safe = speed.isFinite ? min(maxSpeed, max(minSpeed, speed)) : 1.0
+        return String(format: "%.3g×", safe)
+    }
+}
+
 struct AppPreferences: Codable, Equatable {
     var themeMode: ThemeMode = .dark
     var reduceTransparency: Bool = false
@@ -893,7 +953,7 @@ struct AppPreferences: Codable, Equatable {
 
     mutating func selectSpeed(_ value: Double) {
         guard value.isFinite else { return }
-        defaultSpeed = min(4, max(0.25, (value * 100).rounded() / 100))
+        defaultSpeed = min(PlaybackSpeedScale.maxSpeed, max(PlaybackSpeedScale.minSpeed, (value * 100).rounded() / 100))
         if defaultSpeed != 1 { previousSpeed = defaultSpeed }
     }
 

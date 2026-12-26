@@ -87,7 +87,7 @@ struct SourcesView: View {
         }
         .sheet(isPresented: $showAddSheet) {
             EmbyServerFormSheet(existing: editingServer) { saved in
-                store.addOrUpdateServer(saved, makeActive: true)
+                store.addOrUpdateServer(saved, makeActive: true, replacing: editingServer?.id)
                 store.showToast("已连接服务器：\(saved.name)")
             }
             .environment(\.luminoPalette, palette)
@@ -232,6 +232,7 @@ struct EmbyServerFormSheet: View {
     @State private var username: String = ""
     @State private var password: String = ""
     @State private var allowInsecureTLS: Bool = false
+    @State private var loginTask: Task<Void, Never>?
     @State private var isTesting: Bool = false
     @State private var errorMessage: String?
 
@@ -242,7 +243,7 @@ struct EmbyServerFormSheet: View {
                     .font(.system(size: 18, weight: .bold))
                     .foregroundStyle(palette.foreground)
                 Spacer()
-                Button("取消") { dismiss() }
+                Button("取消") { loginTask?.cancel(); dismiss() }
                     .buttonStyle(.plain)
                     .foregroundStyle(palette.secondaryText)
             }
@@ -277,6 +278,8 @@ struct EmbyServerFormSheet: View {
                     .toggleStyle(.checkbox)
             }
 
+            .disabled(isTesting)
+
             if let errorMessage {
                 Text(errorMessage)
                     .font(.system(size: 12.5))
@@ -285,10 +288,16 @@ struct EmbyServerFormSheet: View {
 
             HStack {
                 Spacer()
-                Button("取消") { dismiss() }
+                Button("取消") { loginTask?.cancel(); dismiss() }
                     .buttonStyle(LuminoGlassButtonStyle(compact: true))
                 Button {
-                    Task { await submit() }
+                    guard !isTesting else { return }
+                    isTesting = true
+                    loginTask = Task { @MainActor in
+                        defer { isTesting = false; loginTask = nil }
+                        guard !Task.isCancelled else { return }
+                        await submit()
+                    }
                 } label: {
                     HStack(spacing: 6) {
                         if isTesting { ProgressView().controlSize(.small) }
@@ -302,6 +311,7 @@ struct EmbyServerFormSheet: View {
         .padding(24)
         .frame(width: 480)
         .background(palette.backgroundElevated)
+        .onDisappear { loginTask?.cancel() }
         .onAppear {
             if let existing {
                 name = existing.name
@@ -346,7 +356,6 @@ struct EmbyServerFormSheet: View {
             return
         }
 
-        isTesting = true
         do {
             var server = try await EmbyClient.shared.authenticate(
                 name: name,
@@ -356,14 +365,14 @@ struct EmbyServerFormSheet: View {
                 password: password,
                 allowInsecureTLS: allowInsecureTLS
             )
-            if let existing {
+            guard !Task.isCancelled else { return }
+            if let existing, server.hasSameHistoryOwner(as: existing) {
                 server.id = existing.id
             }
             onSave(server)
             dismiss()
         } catch {
-            errorMessage = error.localizedDescription
+            if !Task.isCancelled { errorMessage = error.localizedDescription }
         }
-        isTesting = false
     }
 }

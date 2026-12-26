@@ -122,9 +122,9 @@ final class DanmakuSpriteCache {
     }
 }
 
-/// Smooth, strictly monotonic PLL media clock for VSync-locked danmaku scrolling.
-/// Absorbs periodic 0.18s mpv time-pos quantization jitter via gentle +/-6% rate nudging
-/// instead of snapping backward or jumping forward.
+/// Smooth, strictly monotonic speed-normalized PLL media clock for VSync-locked danmaku scrolling.
+/// Absorbs periodic mpv time-pos jitter, speed-change audio buffer flushes, and post-seek A/V settle
+/// via smooth bounded rate adjustment instead of freezing abruptly or teleporting forward.
 struct DanmakuSmoothClock {
     private(set) var anchorMediaTime: Double = 0
     private(set) var anchorWallTime: CFTimeInterval = 0
@@ -150,9 +150,11 @@ struct DanmakuSmoothClock {
         isBuffering: Bool,
         speed: Double,
         wallTime: CFTimeInterval,
+        mediaWallTime: CFTimeInterval? = nil,
         timelineID: UInt64 = 0
     ) {
         let safeSpeed = max(0.1, min(8.0, speed))
+        let wasActive = hasInitialized && self.isPlaying && !self.isBuffering
         let stateChanged = (isPlaying != self.isPlaying)
             || (isBuffering != self.isBuffering)
             || abs(safeSpeed - self.speed) > 0.001
@@ -162,20 +164,78 @@ struct DanmakuSmoothClock {
         // Ignore unrelated SwiftUI re-renders (e.g. HUD visibility toggles) when playback state & mediaTime haven't changed
         guard timeChanged || stateChanged else { return }
 
+        let effectiveMediaWall: CFTimeInterval
+        if let mediaWallTime, mediaWallTime > 0, mediaWallTime <= wallTime, wallTime - mediaWallTime < 0.5 {
+            effectiveMediaWall = mediaWallTime
+        } else {
+            effectiveMediaWall = wallTime
+        }
+
+        if reset {
+            hasInitialized = true
+            self.timelineID = timelineID
+            lastInputMediaTime = mediaTime
+            self.isPlaying = isPlaying
+            self.isBuffering = isBuffering
+            self.speed = safeSpeed
+            anchorMediaTime = mediaTime
+            anchorWallTime = effectiveMediaWall
+            displayMediaTime = mediaTime
+            lastSampleWallTime = wallTime
+            return
+        }
+
+        // Carry the existing anchor forward using the OLD speed before applying a speed/state change,
+        // so a state-only update with a stale mediaTime never rewinds the clock anchor.
+        let carriedAnchor: Double
+        if wasActive {
+            let oldElapsed = max(0, min(Self.maxExtrapolation, wallTime - anchorWallTime))
+            carriedAnchor = anchorMediaTime + oldElapsed * self.speed
+        } else {
+            carriedAnchor = max(anchorMediaTime, displayMediaTime)
+        }
+
         self.timelineID = timelineID
-        lastInputMediaTime = mediaTime
         self.isPlaying = isPlaying
         self.isBuffering = isBuffering
         self.speed = safeSpeed
-        anchorMediaTime = mediaTime
-        anchorWallTime = wallTime
 
-        if reset || stateChanged || !isPlaying || isBuffering || mediaTime - displayMediaTime > 0.35 {
-            hasInitialized = true
-            // Only a new file or a confirmed seek may move the display backwards.
-            displayMediaTime = reset ? mediaTime : max(displayMediaTime, mediaTime)
+        if timeChanged {
+            lastInputMediaTime = mediaTime
+            anchorMediaTime = mediaTime
+            anchorWallTime = effectiveMediaWall
+        } else {
+            anchorMediaTime = max(mediaTime, carriedAnchor)
+            anchorWallTime = wallTime
+        }
+
+        if !isPlaying || isBuffering {
+            lastSampleWallTime = max(lastSampleWallTime, wallTime)
+        } else if !wasActive {
+            // Rebase sample wall time when resuming from pause/buffering so first frame never integrates a huge dt.
             lastSampleWallTime = wallTime
         }
+    }
+
+    /// Re-aligns displayMediaTime directly to the live anchor ONLY when no danmaku layers are visible on screen
+    /// (e.g. waking up after an empty danmaku gap so entering comments appear right on time).
+    mutating func realignWhenHidden(at wallTime: CFTimeInterval) {
+        guard hasInitialized else { return }
+        if !isPlaying || isBuffering {
+            displayMediaTime = lastInputMediaTime
+            lastSampleWallTime = wallTime
+            return
+        }
+        let anchorElapsed = max(0, min(Self.maxExtrapolation, wallTime - anchorWallTime))
+        let target = anchorMediaTime + anchorElapsed * speed
+        displayMediaTime = max(displayMediaTime, target)
+        lastSampleWallTime = wallTime
+    }
+
+    /// Rebases `lastSampleWallTime` when waking a paused display link while layers are already visible.
+    mutating func rebaseSampleWall(at wallTime: CFTimeInterval) {
+        guard hasInitialized else { return }
+        lastSampleWallTime = max(lastSampleWallTime, wallTime)
     }
 
     mutating func sample(at wallTime: CFTimeInterval) -> Double {
@@ -184,16 +244,45 @@ struct DanmakuSmoothClock {
 
         let anchorElapsed = max(0, min(Self.maxExtrapolation, wallTime - anchorWallTime))
         let target = anchorMediaTime + anchorElapsed * speed
-        let dt = wallTime - lastSampleWallTime
-        if isStale(at: wallTime) || dt > 0.25 || target - displayMediaTime > 0.35 {
-            displayMediaTime = max(displayMediaTime, target)
-        } else if dt > 0, target + 0.05 >= displayMediaTime {
-            let error = target - displayMediaTime
-            let rateFactor = max(0.94, min(1.06, 1.0 + error * 1.6))
-            let limit = anchorMediaTime + Self.maxExtrapolation * speed
-            displayMediaTime = max(displayMediaTime, min(limit, displayMediaTime + dt * speed * rateFactor))
-        }
+        let rawDt = wallTime - lastSampleWallTime
         lastSampleWallTime = max(lastSampleWallTime, wallTime)
+
+        guard rawDt > 0 else { return displayMediaTime }
+        // Cap per-frame integration dt so waking from a brief pause/hitch never causes a single-frame teleport.
+        let dt = min(rawDt, 0.05)
+
+        // Normalize phase error into wall-clock seconds so response stays smooth across 0.25x–4.00x speeds.
+        let errorWall = (target - displayMediaTime) / speed
+
+        // Only hard-snap on extreme unflagged divergence (> 3.0s wall-equivalent); layers are recycled in renderFrame.
+        if errorWall > 3.0 {
+            displayMediaTime = target
+            return displayMediaTime
+        }
+
+        let rateFactor: Double
+        if errorWall >= 0 {
+            if errorWall <= 0.08 {
+                rateFactor = 1.0 + errorWall
+            } else {
+                rateFactor = min(1.38, 1.08 + (errorWall - 0.08) * 0.50)
+            }
+        } else {
+            let aheadWall = -errorWall
+            if aheadWall <= 0.08 {
+                rateFactor = 1.0 - aheadWall
+            } else if aheadWall <= 0.45 {
+                rateFactor = 0.92 - ((aheadWall - 0.08) / 0.37) * 0.62
+            } else if aheadWall <= 0.60 {
+                rateFactor = 0.30 * (1.0 - (aheadWall - 0.45) / 0.15)
+            } else {
+                rateFactor = 0.0
+            }
+        }
+
+        let limit = anchorMediaTime + Self.maxExtrapolation * speed
+        let advanced = displayMediaTime + dt * speed * rateFactor
+        displayMediaTime = max(displayMediaTime, min(limit, advanced))
         return displayMediaTime
     }
 }
@@ -241,6 +330,7 @@ final class DanmakuLayerHostView: NSView {
     private var clock = DanmakuSmoothClock()
     private var timelineID: UInt64 = 0
     private var lastTime = Double.nan
+    private var lastRenderedMediaTime = Double.nan
     private var lastPrewarmWallTime = 0.0
 
     private var prepared: PreparedDanmaku = .empty
@@ -357,6 +447,7 @@ final class DanmakuLayerHostView: NSView {
         prepared: PreparedDanmaku,
         preparedVersion: UInt64,
         currentTime: Double,
+        currentTimeWallTime: CFTimeInterval = 0,
         isPlaying: Bool,
         isBuffering: Bool,
         speed: Double,
@@ -371,6 +462,7 @@ final class DanmakuLayerHostView: NSView {
         let timelineChanged = self.timelineID != timelineID
         let clockChanged = timelineChanged || lastTime != currentTime || clock.isPlaying != isPlaying ||
             clock.isBuffering != isBuffering || clock.speed != speed
+        let wasPaused = displayLink?.isPaused ?? true
         self.timelineID = timelineID
         lastTime = currentTime
 
@@ -400,10 +492,18 @@ final class DanmakuLayerHostView: NSView {
             isBuffering: isBuffering,
             speed: speed,
             wallTime: nowWall,
+            mediaWallTime: currentTimeWallTime > 0 ? currentTimeWallTime : nil,
             timelineID: timelineID
         )
 
         updateActiveWindowFlag(at: max(currentTime, clock.displayMediaTime))
+        if wasPaused && hasActiveWindow {
+            if activeLayers.isEmpty {
+                clock.realignWhenHidden(at: nowWall)
+            } else {
+                clock.rebaseSampleWall(at: nowWall)
+            }
+        }
         updateDisplayLinkPauseState()
 
         // Immediately draw on paused scrub, HUD move, settings edit, or layout refresh
@@ -517,6 +617,7 @@ final class DanmakuLayerHostView: NSView {
     }
 
     private func recycleAllActiveLayers() {
+        lastRenderedMediaTime = .nan
         guard !activeLayers.isEmpty else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -535,6 +636,10 @@ final class DanmakuLayerHostView: NSView {
         }
 
         let now = clock.sample(at: wallTime) + settings.timeOffset
+        if lastRenderedMediaTime.isFinite && abs(now - lastRenderedMediaTime) > 2.5 {
+            recycleAllActiveLayers()
+        }
+        lastRenderedMediaTime = now
         let scrollDur = max(3.0, settings.duration)
         let fixedDur: Double = 4.2
         let maxWindow = max(scrollDur, fixedDur)
@@ -673,6 +778,7 @@ private struct DanmakuLayerRepresentable: NSViewRepresentable {
     let prepared: PreparedDanmaku
     let preparedVersion: UInt64
     let currentTime: Double
+    let currentTimeWallTime: CFTimeInterval
     let isPlaying: Bool
     let isBuffering: Bool
     let speed: Double
@@ -693,6 +799,7 @@ private struct DanmakuLayerRepresentable: NSViewRepresentable {
             prepared: prepared,
             preparedVersion: preparedVersion,
             currentTime: currentTime,
+            currentTimeWallTime: currentTimeWallTime,
             isPlaying: isPlaying,
             isBuffering: isBuffering,
             speed: speed,
@@ -710,6 +817,7 @@ private struct DanmakuLayerRepresentable: NSViewRepresentable {
 struct DanmakuOverlayView: View {
     let comments: [DanmakuComment]
     let currentTime: Double
+    var currentTimeWallTime: CFTimeInterval = 0
     let isPlaying: Bool
     let isBuffering: Bool
     let speed: Double
@@ -733,6 +841,7 @@ struct DanmakuOverlayView: View {
             prepared: prepared,
             preparedVersion: preparedVersion,
             currentTime: currentTime,
+            currentTimeWallTime: currentTimeWallTime,
             isPlaying: isPlaying,
             isBuffering: isBuffering,
             speed: speed,
@@ -790,9 +899,10 @@ struct DanmakuOverlayView: View {
         filterTask?.cancel()
         layoutTask?.cancel()
         snapshotLayout()
+        // Keep the rendered layout, never reuse an older filter result for a new generation.
+        filteredStage = []
         let raw = comments
         guard !raw.isEmpty else {
-            filteredStage = []
             prepared = .empty
             preparedVersion &+= 1
             return
@@ -811,17 +921,14 @@ struct DanmakuOverlayView: View {
             let result = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
             guard !Task.isCancelled, version == filterVersion else { return }
             filteredStage = result
-            if result.isEmpty {
-                prepared = .empty
-                preparedVersion &+= 1
-                return
-            }
+            // Empty results also revoke any layout scheduled during the debounce interval.
             enqueueLayout(debounceMs: 0)
         }
     }
 
     private func scheduleLayout(debounceMs: UInt64) {
         snapshotLayout()
+        guard !filteredStage.isEmpty else { return }
         enqueueLayout(debounceMs: debounceMs)
     }
 

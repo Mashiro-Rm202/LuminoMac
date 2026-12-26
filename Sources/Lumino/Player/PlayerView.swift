@@ -73,6 +73,8 @@ struct PlayerView: View {
     @State private var listRetry = 0
     @State private var episodeListStatus: String?
     @State private var switchingEpisode = false
+    @State private var previewAttempts = 0
+    @State private var previewRetryAfter: TimeInterval = 0
     @State private var previewTask: Task<Void, Never>?
     @State private var preview: RangeStream.Preview?
     @State private var skipAutoNext = false
@@ -124,6 +126,7 @@ struct PlayerView: View {
             DanmakuOverlayView(
                 comments: danmakuComments,
                 currentTime: mpv.timePos,
+                currentTimeWallTime: mpv.timePosWallTime,
                 isPlaying: mpv.isPlaying,
                 isBuffering: mpv.isBuffering || isScrubbing,
                 speed: mpv.speed,
@@ -819,6 +822,8 @@ struct PlayerView: View {
                         Image(systemName: store.preferences.danmaku.enabled ? "text.bubble.fill" : "text.bubble")
                             .font(.system(size: 14))
                             .foregroundStyle(store.preferences.danmaku.enabled ? palette.primary : .white.opacity(0.65))
+                            .frame(width: 22, height: 24)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .help(store.preferences.speedShortcuts ? "开关弹幕" : "开关弹幕 (D)")
@@ -831,7 +836,8 @@ struct PlayerView: View {
                             Image(systemName: mpv.isMuted || mpv.volume <= 0 ? "speaker.slash.fill" : (mpv.volume < 50 ? "speaker.wave.1.fill" : "speaker.wave.2.fill"))
                                 .font(.system(size: 14))
                                 .foregroundStyle(.white.opacity(0.9))
-                                .frame(width: 20)
+                                .frame(width: 20, height: 24)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
 
@@ -850,19 +856,25 @@ struct PlayerView: View {
                         .frame(width: 78)
                     }
 
-                    // Playback speed (frosted pill + popover so background is never stripped)
+                    // Playback speed (fixed-width pill & fixed 2-decimal readout so adjacent volume never shifts)
                     Button {
                         showSpeedPopover.toggle()
                         wakeControls()
                     } label: {
-                        Text(speedLabel(store.preferences.defaultSpeed))
+                        Text(PlaybackSpeedScale.fixedLabel(store.preferences.defaultSpeed))
                             .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                            .monospacedDigit()
+                            .lineLimit(1)
                             .foregroundStyle(.white.opacity(0.94))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4.5)
-                            .background(Color.white.opacity(abs(mpv.speed - 1.0) > 0.01 ? 0.24 : 0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            .frame(width: 56, height: 24)
+                            .background(
+                                Color.white.opacity(abs(store.preferences.defaultSpeed - 1.0) > 0.001 ? 0.24 : 0.12),
+                                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                     }
                     .buttonStyle(.plain)
+                    .help("播放速度")
                     .popover(isPresented: $showSpeedPopover, arrowEdge: .top) {
                         speedMenu
                     }
@@ -875,8 +887,9 @@ struct PlayerView: View {
                         Image(systemName: "aspectratio")
                             .font(.system(size: 14))
                             .foregroundStyle(.white.opacity(mpv.aspectMode == .auto ? 0.88 : 1.0))
-                            .padding(5)
+                            .frame(width: 26, height: 24)
                             .background(mpv.aspectMode == .auto ? Color.clear : Color.white.opacity(0.20), in: RoundedRectangle(cornerRadius: 7))
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .help("画面比例")
@@ -915,6 +928,8 @@ struct PlayerView: View {
                         Image(systemName: isFullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(.white.opacity(0.92))
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .help("切换全屏 (F)")
@@ -1576,6 +1591,8 @@ struct PlayerView: View {
     private func clearPreview() {
         previewTask?.cancel()
         previewTask = nil
+        previewAttempts = 0
+        previewRetryAfter = 0
         preview = nil
         showTailPrompt = false
     }
@@ -1585,30 +1602,38 @@ struct PlayerView: View {
               let server = currentRequest.server, !currentRequest.isLive else { return }
         let left = duration - position
         guard left <= 30 else {
-            if previewTask != nil || showTailPrompt { clearPreview() }
+            if previewAttempts > 0 || showTailPrompt { clearPreview() }
             return
         }
         let prompt = left <= 8 && !skipAutoNext && store.preferences.autoPlayNextEpisode
         if prompt != showTailPrompt { showTailPrompt = prompt }
         guard previewTask == nil, !switchingEpisode, !mpv.isPaused, !mpv.isBuffering else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if let preview, !preview.needsRefresh { return }
+        guard now >= previewRetryAfter, previewAttempts < 2 else { return }
+        preview = nil
+        previewAttempts += 1
+        previewRetryAfter = now + 6
         let next = episodes.items[episodes.index + 1]
         guard next.type == "Episode" else { return }
         let nextStart = effectiveStartPosition(for: next, server: server)
         let session = activeSessionId
         previewTask = Task { @MainActor in
+            defer { if !Task.isCancelled, activeSessionId == session { previewTask = nil } }
             guard let info = try? await EmbyClient.shared.resolvePlayback(server: server, item: next, preview: true),
                   !Task.isCancelled, isPlayerAlive, activeSessionId == session,
                   info.headers.isEmpty, store.embyInitialHTTPProxy(for: info.streamURL) == nil,
                   RangeStream.eligible(info.streamURL) else { return }
             let source = info.selectedSource
             let listed = next.mediaSources.first { $0.id == source.id }
-            let matchKey = RangeStream.sameOriginStaticMatchKey(
+            let matchKey = RangeStream.previewMatchKey(
                 for: info.streamURL,
                 serverOrigin: URL(string: server.activeURL),
                 itemId: next.id,
                 mediaSourceId: info.mediaSourceId,
                 isTranscoding: info.isTranscoding
             )
+            guard matchKey != nil else { return }
             preview = RangeStream.Preview(
                 url: info.streamURL,
                 allowSelfSigned: info.allowInsecureTLS,
@@ -1658,7 +1683,7 @@ struct PlayerView: View {
 
         let seedMatchKey: String? = {
             guard let server = req.server, let item = req.embyItem else { return nil }
-            return RangeStream.sameOriginStaticMatchKey(
+            return RangeStream.previewMatchKey(
                 for: req.streamURL,
                 serverOrigin: URL(string: server.activeURL),
                 itemId: item.id,
@@ -2079,8 +2104,8 @@ struct PlayerView: View {
         proxySlowMonitorTask = nil
 
         if mpv.usingRanges, currentRequest.embyItem != nil, !mpv.isAtEOF {
-            let resume = mpv.timePos
-            showOSD(mpv.failedTarget == nil ? "分段读取不可用，切换兼容模式" : "定位失败，从上次进度恢复")
+            let resume = mpv.failedTarget ?? mpv.timePos
+            showOSD(mpv.failedTarget == nil ? "分段读取不可用，切换兼容模式" : "切换兼容模式，重试定位")
             startPlayback(for: currentRequest, preserveDanmaku: isLoadingDanmaku || !danmakuComments.isEmpty,
                           compatibility: true, resumeAt: resume, paused: mpv.pauseIntent)
             return
@@ -2144,7 +2169,8 @@ struct PlayerView: View {
                         return nil
                     }
 
-                    if mpv.isBuffering && !mpv.isPaused {
+                    // Positioning deliberately raises isBuffering. It has its own timeout.
+                    if mpv.isBuffering && !mpv.isPaused && mpv.pendingPosition == nil {
                         let speedKBps = mpv.latestCacheSpeedKBps
                         if speedKBps < slowThresholdKBps {
                             slowBufferSeconds += 1
@@ -2166,7 +2192,8 @@ struct PlayerView: View {
                 if let (reason, osd) = triggerReason {
                     if reason == "__STOP__" { return }
                     await MainActor.run {
-                        guard isPlayerAlive, sessionId == activeSessionId else { return }
+                        guard isPlayerAlive, sessionId == activeSessionId, mpv.pendingPosition == nil,
+                              !Task.isCancelled, !mpv.isAtEOF else { return }
                         fallbackCurrentEmbyToSystemProxy(proxy: proxy, reason: reason, osdText: osd)
                     }
                     return
@@ -2181,7 +2208,7 @@ struct PlayerView: View {
         let req = currentRequest
         guard req.embyItem != nil, req.httpProxy == nil, !req.hasFallenBackToProxy else { return }
 
-        let resumePos = mpv.timePos
+        let resumePos = mpv.failedTarget ?? mpv.pendingPosition ?? mpv.timePos
         PlaybackLogger.shared.record(
             level: "INFO",
             category: "proxy-fallback",
@@ -2458,57 +2485,140 @@ struct PlayerView: View {
         store.saveToDisk(immediate: true)
     }
 
-    private func speedLabel(_ speed: Double) -> String {
-        String(format: "%.3g×", speed)
-    }
-
     private func changeSpeed(_ speed: Double, feedback: Bool = true) {
         store.preferences.selectSpeed(speed)
         mpv.setSpeed(store.preferences.defaultSpeed)
         schedulePreferenceSave()
-        if feedback { showOSD("倍速 " + speedLabel(store.preferences.defaultSpeed)) }
+        if feedback { showOSD("倍速 " + PlaybackSpeedScale.fixedLabel(store.preferences.defaultSpeed)) }
     }
 
     private var speedMenu: some View {
-        VStack(spacing: 4) {
-            HStack {
+        let currentSpeed = store.preferences.defaultSpeed
+        let isNormalSpeed = abs(currentSpeed - 1.0) < 0.001
+        let canDecrease = currentSpeed > PlaybackSpeedScale.minSpeed + 0.001
+        let canIncrease = currentSpeed < PlaybackSpeedScale.maxSpeed - 0.001
+        return VStack(spacing: 12) {
+            // Header: title + optional reset chip + fixed-width − / speed / + fine stepper
+            HStack(spacing: 8) {
                 Text("播放速度")
-                Spacer()
-                Text(speedLabel(store.preferences.defaultSpeed)).monospacedDigit()
-            }
-            .padding(.horizontal, 8)
-            Slider(value: Binding(
-                get: { store.preferences.defaultSpeed },
-                set: { changeSpeed($0, feedback: false) }
-            ), in: 0.25...4, step: 0.05)
-            .padding(.horizontal, 8)
-            ForEach(speedOptions, id: \.self) { speed in
-                let selected = abs(store.preferences.defaultSpeed - speed) < 0.001
-                Button {
-                    changeSpeed(speed)
-                    showSpeedPopover = false
-                } label: {
-                    HStack {
-                        Text(speedLabel(speed)).monospacedDigit()
-                        Spacer()
-                        if selected { Image(systemName: "checkmark") }
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.92))
+
+                if !isNormalSpeed {
+                    Button("原速") {
+                        changeSpeed(1.0, feedback: false)
                     }
-                    .padding(.horizontal, 10).padding(.vertical, 5)
-                    .frame(maxWidth: .infinity)
-                    .background(.white.opacity(selected ? 0.16 : 0), in: RoundedRectangle(cornerRadius: 7))
-                    .contentShape(Rectangle())
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.85))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(Color.white.opacity(0.14), in: Capsule())
+                    .buttonStyle(.plain)
+                    .help("恢复 1.00× 原速")
                 }
-                .buttonStyle(.plain)
+
+                Spacer()
+
+                HStack(spacing: 4) {
+                    Button {
+                        changeSpeed(
+                            PlaybackSpeedScale.stepped(from: currentSpeed, delta: -PlaybackSpeedScale.fineStep),
+                            feedback: false
+                        )
+                    } label: {
+                        Image(systemName: "minus")
+                            .font(.system(size: 10.5, weight: .bold))
+                            .foregroundStyle(.white.opacity(canDecrease ? 0.92 : 0.35))
+                            .frame(width: 24, height: 24)
+                            .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canDecrease)
+                    .help("减速 0.05×")
+
+                    Text(PlaybackSpeedScale.fixedLabel(currentSpeed))
+                        .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(.white)
+                        .frame(width: 50, alignment: .center)
+
+                    Button {
+                        changeSpeed(
+                            PlaybackSpeedScale.stepped(from: currentSpeed, delta: PlaybackSpeedScale.fineStep),
+                            feedback: false
+                        )
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 10.5, weight: .bold))
+                            .foregroundStyle(.white.opacity(canIncrease ? 0.92 : 0.35))
+                            .frame(width: 24, height: 24)
+                            .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canIncrease)
+                    .help("加速 0.05×")
+                }
             }
-            Divider()
-            Toggle("倍速快捷键", isOn: Binding(
-                get: { store.preferences.speedShortcuts },
-                set: { store.preferences.speedShortcuts = $0; store.saveToDisk() }
-            )).toggleStyle(.switch).controlSize(.small)
-            Text("A −0.1  ·  S 原速 / 上次  ·  D +0.1")
-                .font(.caption).foregroundStyle(.secondary)
+
+            // Smooth custom precision slider (0.25×–2.00× spans 80% of track; zero cramped ticks)
+            SpeedSlider(value: currentSpeed) { next in
+                changeSpeed(next, feedback: false)
+            }
+
+            // Compact 3×3 preset grid
+            LazyVGrid(
+                columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 3),
+                spacing: 6
+            ) {
+                ForEach(speedOptions, id: \.self) { speed in
+                    let selected = abs(currentSpeed - speed) < 0.001
+                    Button {
+                        changeSpeed(speed)
+                        showSpeedPopover = false
+                    } label: {
+                        Text(PlaybackSpeedScale.presetLabel(speed))
+                            .font(.system(size: 12, weight: selected ? .semibold : .medium, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(selected ? Color.black : .white.opacity(0.9))
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 28)
+                            .background(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .fill(selected ? Color.white.opacity(0.95) : Color.white.opacity(0.09))
+                            )
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            Divider().overlay(Color.white.opacity(0.14))
+
+            VStack(alignment: .leading, spacing: 5) {
+                HStack {
+                    Text("倍速快捷键")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.9))
+                    Spacer()
+                    Toggle("", isOn: Binding(
+                        get: { store.preferences.speedShortcuts },
+                        set: { store.preferences.speedShortcuts = $0; store.saveToDisk() }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .tint(palette.success)
+                }
+                Text("A −0.1  ·  S 原速 / 上次  ·  D +0.1")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.55))
+            }
         }
-        .padding(12).frame(width: 224).preferredColorScheme(.dark)
+        .padding(14)
+        .frame(width: 284)
+        .preferredColorScheme(.dark)
     }
 
     private func togglePanel(_ panel: PlayerSidePanel) {
@@ -2681,6 +2791,113 @@ struct PlayerView: View {
             return String(format: "%d:%02d:%02d", h, m, s)
         }
         return String(format: "%02d:%02d", m, s)
+    }
+}
+
+private struct SpeedSlider: View {
+    let value: Double
+    let onChange: (Double) -> Void
+
+    @State private var isDragging: Bool = false
+
+    private let knobDiameter: CGFloat = 14
+    private let activeKnobDiameter: CGFloat = 16
+    private let trackHeight: CGFloat = 5
+
+    var body: some View {
+        VStack(spacing: 4) {
+            GeometryReader { geo in
+                let radius = knobDiameter / 2
+                let usableWidth = max(1, geo.size.width - knobDiameter)
+                let fraction = PlaybackSpeedScale.fraction(for: value)
+                let knobX = radius + usableWidth * fraction
+                let oneX = radius + usableWidth * PlaybackSpeedScale.fraction(for: 1.0)
+                let twoX = radius + usableWidth * PlaybackSpeedScale.fraction(for: 2.0)
+                let barHeight = isDragging ? 6 : trackHeight
+                let currentKnob = isDragging ? activeKnobDiameter : knobDiameter
+
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.white.opacity(0.18))
+                        .frame(height: barHeight)
+
+                    Capsule()
+                        .fill(Color.white.opacity(0.92))
+                        .frame(width: max(barHeight, knobX), height: barHeight)
+
+                    Circle()
+                        .fill(value > 1.001 ? Color.black.opacity(0.35) : Color.white.opacity(0.45))
+                        .frame(width: 3.5, height: 3.5)
+                        .position(x: oneX, y: geo.size.height / 2)
+
+                    Circle()
+                        .fill(value > 2.001 ? Color.black.opacity(0.35) : Color.white.opacity(0.35))
+                        .frame(width: 3, height: 3)
+                        .position(x: twoX, y: geo.size.height / 2)
+
+                    Circle()
+                        .fill(Color.white)
+                        .frame(width: currentKnob, height: currentKnob)
+                        .shadow(color: .black.opacity(0.45), radius: isDragging ? 5 : 3, y: 1)
+                        .position(x: knobX, y: geo.size.height / 2)
+                }
+                .animation(.easeOut(duration: 0.1), value: isDragging)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { drag in
+                            isDragging = true
+                            let rawFrac = (drag.location.x - radius) / usableWidth
+                            let next = PlaybackSpeedScale.speed(fromFraction: rawFrac)
+                            if abs(next - value) > 0.001 {
+                                onChange(next)
+                            }
+                        }
+                        .onEnded { drag in
+                            let rawFrac = (drag.location.x - radius) / usableWidth
+                            let next = PlaybackSpeedScale.speed(fromFraction: rawFrac)
+                            if abs(next - value) > 0.001 {
+                                onChange(next)
+                            }
+                            isDragging = false
+                        }
+                )
+            }
+            .frame(height: 22)
+
+            GeometryReader { geo in
+                let radius = knobDiameter / 2
+                let usableWidth = max(1, geo.size.width - knobDiameter)
+                let oneX = radius + usableWidth * PlaybackSpeedScale.fraction(for: 1.0)
+                let twoX = radius + usableWidth * PlaybackSpeedScale.fraction(for: 2.0)
+
+                ZStack {
+                    HStack {
+                        scaleMarkButton("0.25×", target: 0.25)
+                        Spacer()
+                        scaleMarkButton("4×", target: 4.0)
+                    }
+                    scaleMarkButton("1×", target: 1.0)
+                        .position(x: oneX, y: geo.size.height / 2)
+                    scaleMarkButton("2×", target: 2.0)
+                        .position(x: twoX, y: geo.size.height / 2)
+                }
+            }
+            .frame(height: 14)
+        }
+    }
+
+    private func scaleMarkButton(_ title: String, target: Double) -> some View {
+        let isCurrent = abs(value - target) < 0.001
+        return Button {
+            onChange(target)
+        } label: {
+            Text(title)
+                .font(.system(size: 10, weight: isCurrent ? .semibold : .regular, design: .monospaced))
+                .foregroundStyle(.white.opacity(isCurrent ? 0.92 : 0.48))
+        }
+        .buttonStyle(.plain)
     }
 }
 

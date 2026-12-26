@@ -24,8 +24,12 @@ hls_dir = None
 if shutil.which("ffmpeg"):
     with tempfile.TemporaryDirectory() as root:
         path = root + "/indexed.mkv"
+        sub = root + "/embedded.srt"
+        with open(sub, "w") as fh:
+            fh.write("1\n00:00:00,000 --> 00:01:20,000\nEmbedded English\n\n")
         subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
-                        "testsrc2=size=640x360:rate=24:duration=90", "-c:v", "libx264",
+                        "testsrc2=size=640x360:rate=24:duration=90", "-i", sub,
+                        "-metadata:s:s:0", "language=eng", "-disposition:s:0", "default", "-c:v", "libx264",
                         "-g", "48", "-preset", "ultrafast", "-b:v", "2400k", path],
                        timeout=40, check=True)
         with open(path, "rb") as sample:
@@ -64,7 +68,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             is_preview = "IsPlayback=false" in self.path
             requests.append(("preview" if is_preview else "switch", 0))
             psid = "preview-session" if is_preview else "formal-session"
-            self.reply_json(f'{{"MediaSources":[{{"Id":"source","Bitrate":8000000,"DirectStreamUrl":"/next.mkv?MediaSourceId=source&PlaySessionId={psid}"}}]}}')
+            self.reply_json(f'{{"MediaSources":[{{"Id":"source","Bitrate":8000000,"DirectStreamUrl":"/next.mkv?MediaSourceId=source&Static=true&PlaySessionId={psid}"}}]}}')
         else:
             self.reply_json('{}')
 
@@ -102,7 +106,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         if self.path.endswith(".srt"):
             if self.path == "/slow-sub.srt":
-                time.sleep(0.35)
+                time.sleep(13)
             requests.append((self.path, 0))
             content = b"1\n00:00:00,000 --> 00:00:09,000\nLumino\n\n"
             self.send_response(200)
@@ -111,6 +115,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(content)
             return
         payload = video if self.path in ("/indexed.mkv", "/next.mkv") else media
+        if self.path == "/etag-change.mkv" and "PlaySessionId=e1" in query:
+            payload = b"OLD!" + payload[4:]
         match = re.fullmatch(r'bytes=(\d+)-(\d*)', self.headers.get("Range", ""))
         if not match:
             self.send_error(400)
@@ -120,6 +126,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             requests.append(("preview budget", end + 1))
         if self.path == "/resume-preview.mkv" and start == 0:
             requests.append(("resume preview budget", end + 1))
+        if self.path == "/resume-preview.mkv" and start == 1048576:
+            requests.append(("resume probe budget", end - start + 1))
         if self.path == "/truncated.mkv":
             payload = video[:540000]
         end = min(end, len(payload)-1)
@@ -158,10 +166,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         first = start + 1 if wrong else start
         self.send_header("Content-Range", f"bytes {first}-{end}/{len(payload)}")
         self.send_header("Content-Length", str(end - start + 1))
-        if self.path == "/session-next.mkv":
+        if self.path in ("/next.mkv", "/preview.mkv", "/resume-preview.mkv", "/session-next.mkv"):
             self.send_header("ETag", '"etag-v1"')
         if self.path == "/etag-change.mkv":
-            self.send_header("ETag", '"etag-v1"' if start == 0 else '"etag-v2"')
+            self.send_header("ETag", '"etag-v1"' if 'PlaySessionId=e1' in query else '"etag-v2"')
         self.end_headers()
         try:
             self.wfile.write(payload[start:end+1])
@@ -185,7 +193,7 @@ with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         assert requests.index(("preview", 0)) < requests.index(("/next.mkv", 0)) < requests.index(("switch", 0))
         print("PASS loopback window, preview before switch, prefix downloaded once")
         sys.exit(0)
-    subprocess.run(args + (["video"] if video else []), timeout=60, check=True)
+    subprocess.run(args + (["video"] if video else []), timeout=110, check=True)
     server.shutdown()
 preview_reads = [offset for path, offset in requests if path == "/preview.mkv"]
 assert preview_reads.count(0) == 1 and 5_000_000 in preview_reads, preview_reads
@@ -199,8 +207,10 @@ assert all((f'/{name}.mkv', 0) in requests for name in ['ignored', 'wrong', 'blo
 srt_reqs = [p for p, _ in requests if p.endswith('.srt')]
 assert srt_reqs[0] == '/2.srt' and '/slow-sub.srt' in srt_reqs and all(p in ('/2.srt', '/slow-sub.srt') for p in srt_reqs), srt_reqs
 session_reads = [offset for path, offset in requests if path == "/session-next.mkv"]
-assert session_reads.count(0) == 2 and any(o >= 5_000_000 for o in session_reads), session_reads
+assert session_reads.count(0) == 3 and any(o >= 5_000_000 for o in session_reads), session_reads
 assert ("resume preview budget", 1048576) in requests, requests
+assert ("resume probe budget", 1) in requests, requests
 if video:
     assert any(p == '/indexed.mkv' and offset > len(video) * .8 for p, offset in requests), requests
-print("PASS HTTP offsets, PlaySessionId reuse, ETag guard, timeout partial seed, resume header cap & HLS seek")
+print("PASS HTTP offsets, PlaySessionId reuse, ETag guard, timeout partial seed, resume header cap")
+print("PASS HLS and indexed MKV" if video else "SKIP HLS and indexed MKV (ffmpeg unavailable)")
