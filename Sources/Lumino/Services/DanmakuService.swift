@@ -32,18 +32,26 @@ final class DanmakuService {
     // A release tag is meaningful only at the end of the title, before technical tags.
     private static let releaseEpisode = #"(?i)(?:\s+-\s*(\d{1,3})(?:v\d+)?|\[(\d{1,3})(?:v\d+)?\])(?=\s*(?:\[|\(|【|$))"#
 
+    private static func normalizedRelease(_ raw: String) -> String {
+        raw.replacingOccurrences(of: "【", with: "[").replacingOccurrences(of: "】", with: "]")
+            .replacingOccurrences(of: "_", with: " ")
+    }
+
+    private static let seasonEpisodePatterns = [
+        #"(?i)\bS(\d{1,2})\s*E(\d{1,4})(?:v\d+)?\b"#,
+        #"(?i)\b(\d{1,2})x(\d{2,3})(?:v\d+)?\b"#
+    ]
+
     static func extractSeasonAndEpisode(from raw: String) -> (season: Int?, episode: Int?) {
-        let raw = raw.replacingOccurrences(of: "_", with: " ")
+        let raw = normalizedRelease(raw)
             .replacingOccurrences(of: #"(?i)\.(mkv|mp4|avi|mov|flv|ts|m2ts|webm|rmvb)$"#, with: "", options: .regularExpression)
         let ns = raw as NSString
         let fullRange = NSRange(location: 0, length: ns.length)
 
-        // Match S02E08 / S2 E8
-        if let re = try? NSRegularExpression(pattern: #"(?i)\bS(\d{1,2})\s*E(\d{1,4})\b"#),
-           let m = re.firstMatch(in: raw, range: fullRange) {
-            let s = Int(ns.substring(with: m.range(at: 1)))
-            let e = Int(ns.substring(with: m.range(at: 2)))
-            return (s, e)
+        for pattern in seasonEpisodePatterns {
+            guard let re = try? NSRegularExpression(pattern: pattern),
+                  let match = re.firstMatch(in: raw, range: fullRange) else { continue }
+            return (Int(ns.substring(with: match.range(at: 1))), Int(ns.substring(with: match.range(at: 2))))
         }
 
         var season: Int? = nil
@@ -57,7 +65,7 @@ final class DanmakuService {
             }
         }
 
-        for pattern in [#"(?i)(?:第\s*(\d{1,4})\s*[集话話回]|\bEP(\d{1,4})\b)"#,
+        for pattern in [#"(?i)(?:第\s*(\d{1,4})\s*[集话話回]|\bEP(?:isode)?\s*(\d{1,4})(?:v\d+)?\b|\[E(\d{1,2})\])"#,
                         releaseEpisode, #"(?i)(?<!\[)\bE(\d{1,4})\b"#] {
             guard let eRe = try? NSRegularExpression(pattern: pattern),
                   let em = eRe.firstMatch(in: raw, range: fullRange) else { continue }
@@ -83,11 +91,11 @@ final class DanmakuService {
     }
 
     static func cleanTitleForSearch(_ raw: String) -> String {
-        var s = raw.replacingOccurrences(of: "_", with: " ")
+        var s = normalizedRelease(raw)
         // Strip file extension
         s = s.replacingOccurrences(of: #"\.(mkv|mp4|avi|mov|flv|ts|m2ts|webm|rmvb)$"#, with: "", options: [.regularExpression, .caseInsensitive])
         // Preserve the title in [group][title][episode][metadata] releases.
-        if let re = try? NSRegularExpression(pattern: #"^\s*\[[^\]]+\]\s*\[([^\]]+)\]\s*\[\d{1,3}(?:[vV]\d+)?\]"#),
+        if let re = try? NSRegularExpression(pattern: #"(?i)^\s*\[[^\]]+\]\s*\[([^\]]+)\]\s*(?=\[\d{1,3}(?:v\d+)?\]|\[?(?:第\s*\d+\s*[季话話回集]|S\d{1,2}\s*E\d+|EP(?:isode)?\s*\d+|E\d{1,2}\b|\d{1,2}x\d{1,3}\b)|-\s*\d+)"#),
            let match = re.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)),
            let range = Range(match.range(at: 1), in: s) {
             s = String(s[range])
@@ -96,8 +104,9 @@ final class DanmakuService {
         // Remove [SubGroup] / 【...】 tags
         s = s.replacingOccurrences(of: #"\[[^\]]*\]|【[^】]*】"#, with: " ", options: .regularExpression)
         // Remove S01E02 / EP02 / 第02集 etc.
-        s = s.replacingOccurrences(of: #"(?i)\bS\d{1,2}\s*E\d{1,3}\b"#, with: " ", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"(?i)\b(?:S\d{1,2}\s*E\d{1,4}|\d{1,2}x\d{2,3}|Season\s*\d{1,2}|EP(?:isode)?\s*\d{1,4})(?:v\d+)?\b|第\s*\d{1,2}\s*季"#, with: " ", options: .regularExpression)
         s = s.replacingOccurrences(of: #"第\s*\d{1,3}\s*[集话話回]"#, with: " ", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"(?i)(?<=[\s.])(?:19|20)\d{2}(?=[. ]+(?:\d{3,4}p|WEB|BluRay))|(?<=x26[45])-[A-Za-z0-9]+$"#, with: " ", options: .regularExpression)
         // Remove resolution / codec tokens
         s = s.replacingOccurrences(of: #"(?i)\b(2160p|1080p|720p|4k|uhd|hdr10\+?|hdr|dv|dolby|web-?dl|webrip|bluray|bdrip|remux|x264|x265|hevc|h\.?264|h\.?265|av1|aac|flac|dts|10bit|8bit)\b"#, with: " ", options: .regularExpression)
         s = s.replacingOccurrences(of: #"\(\s*\)|(?i)\bEP?\d{1,4}\b"#, with: " ", options: .regularExpression)
@@ -118,6 +127,12 @@ final class DanmakuService {
         episodeNumber: Int?,
         settings: DanmakuSettings
     ) async -> DanmakuSearchResult {
+        guard settings.onlineMatching == true else {
+            return DanmakuSearchResult(candidates: [], warnings: ["未允许联网匹配"])
+        }
+        guard settings.sourceMode != .dandanplay || settings.permitsEndpoint else {
+            return DanmakuSearchResult(candidates: [], warnings: ["请先在设置中确认 HTTP 弹幕接口"])
+        }
         let cleanKeyword = Self.cleanTitleForSearch(keyword)
         guard !cleanKeyword.isEmpty else { return DanmakuSearchResult(candidates: [], warnings: []) }
 
@@ -214,17 +229,33 @@ final class DanmakuService {
         }
     }
 
+    struct CommentBudget {
+        // Stop queuing work for pathological segment indexes or very slow sources.
+        let deadline = ContinuousClock.now.advanced(by: .seconds(120))
+        var remainingRows = 150_000
+        var remainingBytes = 24 * 1024 * 1024
+        mutating func accept(_ row: DanmakuComment) -> Bool {
+            let bytes = row.text.utf8.count + row.id.utf8.count + row.source.utf8.count
+            guard remainingRows > 0, bytes <= remainingBytes else { return false }
+            remainingRows -= 1
+            remainingBytes -= bytes
+            return true
+        }
+    }
+
     struct CommentResult {
         let comments: [DanmakuComment]
         var totalSegments = 0
         var loadedSegments = 0
         var missingSegments = 0
+        var budgetReached = false
         var incompleteXML = false
         var xmlFallback = false
 
         var pendingSegments: Int { max(0, totalSegments - loadedSegments - missingSegments) }
-        var isPartial: Bool { incompleteXML || missingSegments > 0 || pendingSegments > 0 }
+        var isPartial: Bool { budgetReached || incompleteXML || missingSegments > 0 || pendingSegments > 0 }
         var coverageText: String {
+            if budgetReached { return "弹幕达到容量或时间上限，仅显示部分内容" }
             if incompleteXML { return "XML 不完整" }
             if xmlFallback { return "XML 弹幕池 · 非历史总量" }
             guard totalSegments > 0 else { return "本次获取" }
@@ -243,6 +274,10 @@ final class DanmakuService {
         for candidate: DanmakuCandidate, settings: DanmakuSettings, position: Double = 0,
         onPreview: (@MainActor (CommentResult) -> Void)? = nil
     ) async throws -> CommentResult {
+        guard settings.onlineMatching == true,
+              candidate.platform != "dandanplay" || settings.permitsEndpoint else {
+            throw URLError(.userAuthenticationRequired)
+        }
         switch candidate.platform {
         case "bilibili":
             return try await fetchBilibiliComments(cid: candidate.targetId, duration: candidate.commentDuration, position: position, onPreview: onPreview)
@@ -555,11 +590,14 @@ final class DanmakuService {
             var rows: [DanmakuComment] = []
             var loaded = 0
             var missing = 0
+            var budget = CommentBudget()
+            var truncated = false
             var previewSent = false
             try await withThrowingTaskGroup(of: [DanmakuComment]?.self) { group in
                 var cursor = 0
                 while cursor < count || !group.isEmpty {
                     try Task.checkCancellation()
+                    if ContinuousClock.now >= budget.deadline { truncated = true; group.cancelAll(); break }
                     while cursor < count && cursor - loaded - missing < 3 {
                         let index = order[cursor]
                         cursor += 1
@@ -576,7 +614,11 @@ final class DanmakuService {
                     try Task.checkCancellation()
                     if let result {
                         loaded += 1
-                        for row in result where seen.insert(row.id).inserted { rows.append(row) }
+                        for row in result where seen.insert(row.id).inserted {
+                            guard budget.accept(row) else { truncated = true; break }
+                            rows.append(row)
+                        }
+                        if truncated { group.cancelAll(); break }
                     } else {
                         missing += 1
                         if loaded == 0 && missing == 3 { group.cancelAll(); break }
@@ -591,8 +633,8 @@ final class DanmakuService {
             try Task.checkCancellation()
             if !rows.isEmpty {
                 let partial = CommentResult(comments: rows.sorted { $0.time < $1.time }, totalSegments: count,
-                                            loadedSegments: loaded, missingSegments: count - loaded)
-                if loaded == count { return partial }
+                                            loadedSegments: loaded, missingSegments: count - loaded, budgetReached: truncated)
+                if truncated || loaded == count { return partial }
                 let xml = try? await fetchBilibiliXML(cid: cid)
                 try Task.checkCancellation()
                 if let xml, xml.comments.count > rows.count { return xml }
@@ -855,6 +897,7 @@ final class DanmakuService {
             throw NSError(domain: "DanmakuService", code: 2, userInfo: [NSLocalizedDescriptionKey: "腾讯弹幕索引格式无效或暂无分段"])
         }
 
+        guard segIndex.count <= 4096 else { throw URLError(.dataLengthExceedsMaximum) }
         // Count malformed entries as failed. Sort once around the current video position (milliseconds).
         let positionMS = max(0, position) * 1000
         var segments: [(name: String, start: Double)] = []
@@ -877,9 +920,11 @@ final class DanmakuService {
         var seen = Set<String>()
         var comments: [DanmakuComment] = []
 
+        var budget = CommentBudget()
+        var truncated = false
         func snapshot() -> CommentResult {
             CommentResult(comments: comments.sorted { $0.time < $1.time }, totalSegments: total,
-                          loadedSegments: loaded, missingSegments: failed)
+                          loadedSegments: loaded, missingSegments: failed, budgetReached: truncated)
         }
 
         // A sliding window lets one slow segment finish independently. Publish a small
@@ -890,6 +935,7 @@ final class DanmakuService {
             var finished = 0
             while next < segments.count || !group.isEmpty {
                 try Task.checkCancellation()
+                if ContinuousClock.now >= budget.deadline { truncated = true; group.cancelAll(); break }
                 while next < segments.count && next - finished < concurrency {
                     let name = segments[next].name
                     next += 1
@@ -899,7 +945,11 @@ final class DanmakuService {
                 finished += 1
                 if let batch {
                     loaded += 1
-                    for item in batch where seen.insert(item.id).inserted { comments.append(item) }
+                    for item in batch where seen.insert(item.id).inserted {
+                        guard budget.accept(item) else { truncated = true; break }
+                        comments.append(item)
+                    }
+                    if truncated { group.cancelAll(); break }
                 } else {
                     failed += 1
                 }

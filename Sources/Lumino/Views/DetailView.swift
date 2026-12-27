@@ -112,6 +112,14 @@ struct DetailView: View {
     @State private var selectedSeasonId: String?
     @State private var episodes: [EmbyMediaItem] = []
     @State private var nextUpEpisode: EmbyMediaItem?
+    @State private var detailRevision = 0
+    @State private var failedDetails: [String] = []
+    @State private var collectionOffset = 0
+    @State private var collectionHasMore = false
+    @State private var collectionLoading = false
+    @State private var collectionFailed = false
+    @State private var collectionRevision = 0
+    @State private var completedCollectionRevision = -1
     @State private var collectionItems: [EmbyMediaItem] = []
     @State private var similarItems: [EmbyMediaItem] = []
     @State private var selectedMediaSourceId: String?
@@ -151,6 +159,12 @@ struct DetailView: View {
                     heroBackdropSection(authHeaders: authHeaders)
 
                     VStack(alignment: .leading, spacing: 26) {
+                        if !failedDetails.isEmpty {
+                            HStack {
+                                Text("\(failedDetails.joined(separator: "、")) 加载失败").foregroundStyle(palette.warning)
+                                Button("重试") { detailRevision &+= 1 }
+                            }
+                        }
                         // Version / Media source selector (for multi-version movies)
                         if detailedItem.mediaSources.count > 1 {
                             VStack(alignment: .leading, spacing: 10) {
@@ -187,9 +201,9 @@ struct DetailView: View {
                         }
 
                         // Collection / BoxSet items
-                        if detailedItem.type == "BoxSet", !collectionItems.isEmpty {
+                        if detailedItem.type == "BoxSet" {
                             VStack(alignment: .leading, spacing: 14) {
-                                SectionHeaderBar(title: "合集内影片", subtitle: "共 \(collectionItems.count) 部 · 按发行时间排序")
+                                SectionHeaderBar(title: "合集内影片", subtitle: "已加载 \(collectionItems.count) 部 · 按发行时间排序")
                                 LazyVGrid(columns: boxSetGridColumns, spacing: 20) {
                                     ForEach(collectionItems) { child in
                                         PosterMediaCard(
@@ -202,6 +216,18 @@ struct DetailView: View {
                                             }
                                         )
                                     }
+                                }
+                                if collectionLoading {
+                                    ProgressView().controlSize(.small)
+                                } else if collectionHasMore || collectionFailed {
+                                    Button(collectionFailed ? "合集加载失败，重试" : "加载更多") {
+                                        collectionRevision &+= 1
+                                    }
+                                }
+                            }
+                            .task(id: collectionRevision) {
+                                if collectionOffset == 0 || collectionLoading || collectionRevision > completedCollectionRevision {
+                                    await loadCollectionPage()
                                 }
                             }
                         }
@@ -272,7 +298,7 @@ struct DetailView: View {
             }
         }
         .ignoresSafeArea(edges: .top)
-        .task {
+        .task(id: detailRevision) {
             await loadFullDetails()
         }
         .task(id: selectedSeasonId) {
@@ -821,7 +847,29 @@ struct DetailView: View {
 
     // MARK: - Data Loading & Sync
 
+    private func loadCollectionPage() async {
+        let start = collectionOffset
+        collectionLoading = true
+        collectionFailed = false
+        do {
+            let page = try await EmbyClient.shared.fetchBoxSetPage(server: server, boxSetId: item.id, start: start)
+            guard !Task.isCancelled, start == collectionOffset else { return }
+            var seen = Set(collectionItems.map(\.id))
+            let fresh = page.items.filter { seen.insert($0.id).inserted }
+            collectionItems.append(contentsOf: fresh)
+            collectionOffset = page.nextOffset
+            collectionHasMore = page.hasMore && page.nextOffset > start && (!fresh.isEmpty || page.items.isEmpty)
+        } catch {
+            guard !Task.isCancelled else { return }
+            collectionFailed = true
+        }
+        completedCollectionRevision = collectionRevision
+        collectionLoading = false
+    }
+
     private func loadFullDetails() async {
+        failedDetails = []
+        var failures: [String] = []
         let favoriteAtStart = favoriteVersion
         let playedAtStart = playedVersion
         // If user tapped an Episode from Resume, jump into full detail and also fetch sibling episodes
@@ -837,45 +885,47 @@ struct DetailView: View {
             } else {
                 selectedMediaSourceId = full.mediaSources.first?.id
             }
+        } else {
+            failures.append("影片详情")
         }
 
         guard !Task.isCancelled else { return }
 
-        if detailedItem.type == "BoxSet" {
-            collectionItems = (try? await EmbyClient.shared.fetchBoxSetItems(server: server, boxSetId: detailedItem.id)) ?? []
-        } else if detailedItem.type == "Series" {
+        if detailedItem.type == "Series" {
             async let seasonsTask = EmbyClient.shared.fetchSeasons(server: server, seriesId: detailedItem.id)
             async let nextUpTask = EmbyClient.shared.fetchNextUp(server: server, seriesId: detailedItem.id)
 
-            let sList = (try? await seasonsTask) ?? []
-            let nextList = (try? await nextUpTask) ?? []
+            let sList = try? await seasonsTask
+            let nextList = try? await nextUpTask
             guard !Task.isCancelled else { return }
 
-            seasons = sList
-            nextUpEpisode = nextList.first
-
-            // Prefer selecting the season containing NextUp so CTA & visible episode list match (P1-09)
-            if let nextSeasonId = nextUpEpisode?.seasonId, sList.contains(where: { $0.id == nextSeasonId }) {
-                selectedSeasonId = nextSeasonId
-            } else if let first = sList.first {
-                selectedSeasonId = first.id
-            }
+            if let nextList { nextUpEpisode = nextList.first } else { failures.append("下一集") }
+            if let sList {
+                seasons = sList
+                if !sList.contains(where: { $0.id == selectedSeasonId }) {
+                    selectedSeasonId = sList.first(where: { $0.id == nextUpEpisode?.seasonId })?.id ?? sList.first?.id
+                }
+            } else { failures.append("季列表") }
         } else if detailedItem.type == "Episode", let sid = detailedItem.seriesId, let seasonId = detailedItem.seasonId {
-            let fetched = (try? await EmbyClient.shared.fetchEpisodes(server: server, seriesId: sid, seasonId: seasonId)) ?? []
-            guard !Task.isCancelled else { return }
-            episodes = fetched
-            let ordered = EpisodeNavigator.ordered(fetched, reversed: isEpisodesReversed)
-            let chunks = EpisodeNavigator.chunks(for: ordered)
-            if let idx = EpisodeNavigator.chunkIndex(containingEpisodeId: detailedItem.id, in: chunks, orderedEpisodes: ordered) {
-                selectedChunkIndex = idx
-                highlightedEpisodeId = detailedItem.id
-            } else {
-                selectedChunkIndex = 0
-            }
+            if let fetched = try? await EmbyClient.shared.fetchEpisodes(server: server, seriesId: sid, seasonId: seasonId) {
+                guard !Task.isCancelled else { return }
+                episodes = fetched
+                let ordered = EpisodeNavigator.ordered(fetched, reversed: isEpisodesReversed)
+                let chunks = EpisodeNavigator.chunks(for: ordered)
+                if let idx = EpisodeNavigator.chunkIndex(containingEpisodeId: detailedItem.id, in: chunks, orderedEpisodes: ordered) {
+                    selectedChunkIndex = idx
+                    highlightedEpisodeId = detailedItem.id
+                } else {
+                    selectedChunkIndex = 0
+                }
+            } else { failures.append("同季剧集") }
         }
 
         guard !Task.isCancelled else { return }
-        similarItems = (try? await EmbyClient.shared.fetchSimilar(server: server, itemId: detailedItem.id, limit: 12)) ?? []
+        let similar = try? await EmbyClient.shared.fetchSimilar(server: server, itemId: detailedItem.id, limit: 12)
+        guard !Task.isCancelled else { return }
+        if let similar { similarItems = similar } else { failures.append("相关推荐") }
+        failedDetails = failures
     }
 
     private func loadEpisodes(seasonId: String) async {

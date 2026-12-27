@@ -1,5 +1,6 @@
 import Foundation
 import CFNetwork
+import Darwin
 
 enum SystemProxyDetector {
     /// Returns the active HTTP/HTTPS/SOCKS proxy URL from environment variables or macOS system network settings.
@@ -55,16 +56,80 @@ enum SystemProxyDetector {
                (bytes[0] == 172 && (16...31).contains(bytes[1]))
     }
 
-    nonisolated static func isLocalOrPrivateHost(_ host: String) -> Bool {
-        let lower = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if lower == "localhost" || lower == "::1" || lower == "127.0.0.1" || lower.hasSuffix(".local") {
-            return true
+    private static func normalized(_ host: String) -> String {
+        host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: " [].\t\n"))
+            .components(separatedBy: "%")[0]
+    }
+
+    private static func address(_ host: String) -> [UInt8]? {
+        var v4 = in_addr()
+        if inet_pton(AF_INET, host, &v4) == 1 { return withUnsafeBytes(of: v4) { Array($0) } }
+        var v6 = in6_addr()
+        guard inet_pton(AF_INET6, host, &v6) == 1 else { return nil }
+        let bytes = withUnsafeBytes(of: v6) { Array($0) }
+        if bytes.prefix(10).allSatisfy({ $0 == 0 }), bytes[10] == 255, bytes[11] == 255 {
+            return Array(bytes.suffix(4))
         }
-        if lower.hasPrefix("127.") {
-            let octets = lower.split(separator: ".", omittingEmptySubsequences: false)
-            return octets.count == 4 && octets.allSatisfy { UInt8($0) != nil }
+        return bytes
+    }
+
+    static func isLoopback(_ host: String) -> Bool {
+        let name = normalized(host)
+        guard let bytes = address(name) else { return name == "localhost" }
+        return bytes.count == 4 ? bytes[0] == 127 : bytes.dropLast().allSatisfy { $0 == 0 } && bytes.last == 1
+    }
+
+    static func needsHTTPWarning(_ url: URL?) -> Bool {
+        url?.scheme?.lowercased() == "http" && !isLoopback(url?.host ?? "")
+    }
+
+    static func isLocalOrPrivateHost(_ host: String) -> Bool {
+        let name = normalized(host)
+        if isLoopback(name) || isLANHost(name) || name.hasSuffix(".localhost") { return true }
+        guard let bytes = address(name) else { return !name.contains(".") && !name.contains(":") }
+        if bytes.count == 4 {
+            return bytes[0] == 0 || bytes[0] >= 224 || (bytes[0] == 100 && (64...127).contains(bytes[1]))
+                || (bytes[0] == 169 && bytes[1] == 254) || isLANHost(bytes.map(String.init).joined(separator: "."))
         }
-        return lower == "[::1]" || isLANHost(lower)
+        return bytes[0] == 0xff || bytes[0] & 0xfe == 0xfc || (bytes[0] == 0xfe && bytes[1] & 0xc0 == 0x80)
+            || bytes.allSatisfy { $0 == 0 }
+    }
+
+    static func bypassesProxy(_ url: URL, exceptions: [String]? = nil) -> Bool {
+        let host = normalized(url.host ?? "")
+        if isLocalOrPrivateHost(host) { return true }
+        let rules = exceptions ?? {
+            let env = ProcessInfo.processInfo.environment
+            let system = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any]
+            return [env["NO_PROXY"], env["no_proxy"]].compactMap { $0 }
+                + (system?[kCFNetworkProxiesExceptionsList as String] as? [String] ?? [])
+        }()
+        let port = url.port ?? (url.scheme?.lowercased() == "https" ? 443 : 80)
+        for list in rules {
+            for field in list.split(separator: ",") {
+                var rule = field.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if rule == "*" { return true }
+                if let slash = rule.firstIndex(of: "/") {
+                    guard let bits = Int(rule[rule.index(after: slash)...]), let a = address(host),
+                          let b = address(normalized(String(rule[..<slash]))), a.count == b.count,
+                          (0...a.count * 8).contains(bits) else { continue }
+                    let full = bits / 8, extra = bits % 8
+                    if a.prefix(full) == b.prefix(full),
+                       extra == 0 || a[full] >> (8 - extra) == b[full] >> (8 - extra) { return true }
+                    continue
+                }
+                if let colon = rule.lastIndex(of: ":"), rule.firstIndex(of: ":") == colon || rule.contains("]:") {
+                    guard Int(rule[rule.index(after: colon)...]) == port else { continue }
+                    rule = String(rule[..<colon])
+                }
+                if rule.hasPrefix("*.") { rule.removeFirst(2) }
+                rule = normalized(rule)
+                if rule.isEmpty { continue }
+                if host == rule || host.hasSuffix("." + rule) { return true }
+                if rule.contains("*"), fnmatch(rule, host, 0) == 0 { return true }
+            }
+        }
+        return false
     }
 }
 
@@ -243,8 +308,7 @@ enum StreamResolver {
         let referer = sanitizeHeaderValue(customReferer)
         let userAgent = sanitizeHeaderValue(customUserAgent)
 
-        let host = url.host ?? ""
-        let rawProxy = SystemProxyDetector.isLocalOrPrivateHost(host) ? nil : SystemProxyDetector.currentProxyURL()
+        let rawProxy = SystemProxyDetector.bypassesProxy(url) ? nil : SystemProxyDetector.currentProxyURL()
         let mpvProxy = SystemProxyDetector.mpvCompatibleHTTPProxy(rawProxy)
 
         let useYtDlp: Bool
@@ -315,6 +379,7 @@ enum StreamResolver {
         req.setValue("Lumino/1.0 (macOS; Apple Silicon)", forHTTPHeaderField: "User-Agent")
 
         let config = URLSessionConfiguration.ephemeral
+        if SystemProxyDetector.bypassesProxy(url) { config.connectionProxyDictionary = [:] }
         config.timeoutIntervalForRequest = 3.0
         config.timeoutIntervalForResource = 4.0
         let session = URLSession(configuration: config)
@@ -332,7 +397,7 @@ enum StreamResolver {
         return false
     }
 
-    private static func runYtDlp(
+    static func runYtDlp(
         executablePath: String,
         url: URL,
         quality: StreamQualityPreference,
@@ -345,16 +410,15 @@ enum StreamResolver {
 
         let formatSelector = quality.ytdlpFormatSelector(preferHLS: isYouTubeURL(url))
         var args: [String] = [
-            "--no-playlist",
+            "--ignore-config", "--no-exec", "--no-playlist",
             "--dump-single-json",
             "--no-warnings",
             "--no-color",
             "--socket-timeout", "15",
             "-f", formatSelector
         ]
-        if let proxy, !proxy.isEmpty {
-            args.append(contentsOf: ["--proxy", proxy])
-        }
+        // An explicit empty proxy also disables inherited environment proxies.
+        args.append(contentsOf: ["--proxy", proxy ?? ""])
         if let referer {
             args.append(contentsOf: ["--referer", referer])
         }
@@ -390,6 +454,23 @@ enum StreamResolver {
             var timedOut = false
             var cancelled = false
             var finished = false
+            var exceededLimit = false
+            func drain(_ pipe: Pipe, limit: Int) -> Data {
+                var data = Data()
+                do {
+                    while let chunk = try pipe.fileHandleForReading.read(upToCount: 64 * 1024), !chunk.isEmpty {
+                        guard chunk.count <= limit - data.count else {
+                            lock.lock()
+                            exceededLimit = true
+                            lock.unlock()
+                            terminateIfRunning()
+                            return Data()
+                        }
+                        data.append(chunk)
+                    }
+                } catch { terminateIfRunning(); return Data() }
+                return data
+            }
             var stdoutData = Data()
             var stderrData = Data()
 
@@ -472,7 +553,7 @@ enum StreamResolver {
                 group.enter()
                 DispatchQueue.global(qos: .userInitiated).async {
                     defer { try? stdoutPipe.fileHandleForReading.close() }
-                    let data = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+                    let data = box.drain(stdoutPipe, limit: 16 * 1024 * 1024)
                     box.lock.lock()
                     box.stdoutData = data
                     box.lock.unlock()
@@ -482,7 +563,7 @@ enum StreamResolver {
                 group.enter()
                 DispatchQueue.global(qos: .userInitiated).async {
                     defer { try? stderrPipe.fileHandleForReading.close() }
-                    let data = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+                    let data = box.drain(stderrPipe, limit: 512 * 1024)
                     box.lock.lock()
                     box.stderrData = data
                     box.lock.unlock()
@@ -502,6 +583,7 @@ enum StreamResolver {
                     box.lock.lock()
                     let timedOut = box.timedOut
                     let cancelled = box.cancelled
+                    let exceededLimit = box.exceededLimit
                     let outData = box.stdoutData
                     let errData = box.stderrData
                     box.lock.unlock()
@@ -512,6 +594,10 @@ enum StreamResolver {
                     }
                     if timedOut {
                         continuation.resume(throwing: StreamResolverError.ytDlpTimedOut)
+                        return
+                    }
+                    if exceededLimit {
+                        continuation.resume(throwing: StreamResolverError.ytDlpFailed("网页解析输出过大，请使用媒体直链。"))
                         return
                     }
                     if process.terminationStatus != 0 || outData.isEmpty {
@@ -621,11 +707,12 @@ enum StreamResolver {
             setHeaderCaseInsensitive(&mergedHeaders, key: "User-Agent", value: overrideUserAgent)
         }
 
-        // Never forward arbitrary proxy-breaking headers like Accept-Encoding (libmpv/FFmpeg handles compression itself)
-        mergedHeaders = mergedHeaders.filter { key, _ in
-            let lower = key.lowercased()
-            return lower != "accept-encoding" && lower != "accept"
-        }
+        // mpv applies headers to more than one hop, including separate audio.
+        // Do not copy credentials or transport controls out of the resolver.
+        let publicHeaders: Set<String> = ["user-agent", "referer", "origin", "accept-language"]
+        mergedHeaders = mergedHeaders.filter { publicHeaders.contains($0.key.lowercased()) }
+        let direct = SystemProxyDetector.bypassesProxy(finalVideoURL)
+            || audioURL.map { SystemProxyDetector.bypassesProxy($0) } == true
 
         let subtitles = extractPreferredSubtitles(from: json, headers: mergedHeaders)
 
@@ -634,7 +721,7 @@ enum StreamResolver {
             streamURL: finalVideoURL,
             externalAudioURL: audioURL,
             headers: mergedHeaders,
-            httpProxy: mpvProxy,
+            httpProxy: direct ? nil : mpvProxy,
             duration: duration,
             isLive: isLive,
             externalSubtitles: subtitles,

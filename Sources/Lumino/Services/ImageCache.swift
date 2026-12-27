@@ -15,7 +15,7 @@ final class EmbyTransport: @unchecked Sendable {
 
     func session(for url: URL, system: URLSession, direct: URLSession) -> URLSession {
         guard lock.withLock({ useProxy }), system !== direct,
-              !SystemProxyDetector.isLocalOrPrivateHost(url.host ?? ""),
+              !SystemProxyDetector.bypassesProxy(url),
               let raw = SystemProxyDetector.mpvCompatibleHTTPProxy(SystemProxyDetector.currentProxyURL())
         else { return direct }
         // Mirror mpv's selected HTTP endpoint for both HTTP and HTTPS requests.
@@ -72,6 +72,9 @@ final class OriginPolicy: NSObject, URLSessionTaskDelegate, Sendable {
 
     func redirected(_ request: URLRequest, from source: URL?) -> URLRequest? {
         guard let url = request.url, let source else { return nil }
+        if SystemProxyDetector.isLocalOrPrivateHost(url.host ?? ""),
+           (!SystemProxyDetector.isLocalOrPrivateHost(origin.host ?? "")
+            || !SystemProxyDetector.isLocalOrPrivateHost(source.host ?? "")) { return nil }
         let sameOriginAsSource = EmbyClient.isSameOrigin(url, source)
         let sameOriginAsRoot = EmbyClient.isSameOrigin(url, origin)
         let upgradedFromRoot = EmbyClient.isSameHostHTTPSUpgrade(from: origin, to: url)
@@ -91,7 +94,7 @@ final class OriginPolicy: NSObject, URLSessionTaskDelegate, Sendable {
         if url.scheme?.lowercased() != "https" {
             // Only allow a port change on the very same LAN host. Never downgrade
             // an HTTPS hop or forward the original account's query credentials.
-            guard origin.scheme == "http", source.scheme == "http", url.scheme == "http",
+            guard origin.scheme?.lowercased() == "http", source.scheme?.lowercased() == "http", url.scheme?.lowercased() == "http",
                   let host = origin.host?.lowercased(),
                   SystemProxyDetector.isLANHost(host) || host == "127.0.0.1" || host == "localhost",
                   source.host?.lowercased() == host, url.host?.lowercased() == host else { return nil }

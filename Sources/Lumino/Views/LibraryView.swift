@@ -30,7 +30,7 @@ struct LibraryView: View {
         get { store.selectedLibraryId }
         nonmutating set { store.selectedLibraryId = newValue }
     }
-    @State private var selectedTypeFilter: String = "Movie,Series"
+    @State private var selectedTypeFilter: String = "Movie,Series,BoxSet,Video"
     @State private var sortOption: LibrarySortOption = .dateCreated
     @State private var items: [EmbyMediaItem] = []
     @State private var nextOffset = 0
@@ -154,12 +154,14 @@ struct LibraryView: View {
 
                 // Type filter
                 Picker("类型", selection: $selectedTypeFilter) {
-                    Text("全部").tag("Movie,Series")
+                    Text("全部").tag("Movie,Series,BoxSet,Video")
                     Text("电影").tag("Movie")
+                    Text("视频").tag("Video")
+                    Text("合集").tag("BoxSet")
                     Text("剧集").tag("Series")
                 }
-                .pickerStyle(.segmented)
-                .frame(width: 180)
+                .pickerStyle(.menu)
+                .frame(width: 130)
 
                 // Sort menu
                 Picker("排序", selection: $sortOption) {

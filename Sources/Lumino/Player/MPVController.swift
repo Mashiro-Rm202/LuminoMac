@@ -327,6 +327,7 @@ final class MPVController: ObservableObject {
     private var waitSince = 0.0
     private var seekGeneration: UInt64 = 0
     private(set) var failedTarget: Double?
+    var retryPosition: Double { failedTarget ?? pendingPosition ?? timePos }
     #if LUMINO_CHECKS
     private(set) var verifiedSeekCount = 0
     // Exercise the real command/restart/timer path when the decoder snaps to a keyframe.
@@ -1663,12 +1664,21 @@ final class MPVController: ObservableObject {
                 self.resources.cancelSeekVerify()
                 return
             }
+            // After the fast window, keep sampling a slow seek until the existing
+            // session watchdog expires. Never promote a stale time-pos on timeout.
+            func slowRecheck() {
+                state.attempts = 0
+                state.stableTicks = 0
+                self.resources.seekVerifyState = state
+                timer.schedule(deadline: .now() + .milliseconds(400), repeating: .milliseconds(400),
+                               leeway: .milliseconds(40))
+            }
             state.attempts += 1
             var cur = 0.0
             let hasTime = mpv_get_property(self.resources.mpv, "time-pos", MPV_FORMAT_DOUBLE, &cur) >= 0 && cur.isFinite
             guard hasTime else {
                 if state.attempts >= 15 {
-                    self.resources.cancelSeekVerify()
+                    slowRecheck()
                 } else {
                     self.resources.seekVerifyState = state
                 }
@@ -1695,7 +1705,7 @@ final class MPVController: ObservableObject {
                 state.lastPosition = nextPos
                 self.resources.seekVerifyState = state
             case .giveUp:
-                self.resources.cancelSeekVerify()
+                slowRecheck()
             }
         }
         resources.seekVerifyTimer = timer

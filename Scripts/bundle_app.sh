@@ -130,7 +130,15 @@ cp "$PROJECT_DIR/Resources/Shaders/"*.glsl "$STAGING_APP/Contents/Resources/Shad
 LEGAL="$STAGING_APP/Contents/Resources/Legal"
 python3 "$PROJECT_DIR/Scripts/source_release.py" --legal "$LEGAL"
 
-cat > "$STAGING_APP/Contents/Info.plist" << 'EOF'
+# Keep the SwiftPM fallback version and the packaged app in lockstep.
+VERSION_SOURCE="$PROJECT_DIR/Sources/Lumino/Models/AppModels.swift"
+APP_VERSION="$(sed -nE 's/^    static let fallback = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' "$VERSION_SOURCE")"
+APP_BUILD="$(sed -nE 's/^    static let build = ([0-9]+)$/\1/p' "$VERSION_SOURCE")"
+[[ "$APP_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$APP_BUILD" =~ ^[0-9]+$ ]] || {
+    echo "Invalid LuminoVersion in AppModels.swift" >&2
+    exit 1
+}
+cat > "$STAGING_APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -142,9 +150,9 @@ cat > "$STAGING_APP/Contents/Info.plist" << 'EOF'
     <key>CFBundleIdentifier</key>
     <string>com.lumino.mac</string>
     <key>CFBundleVersion</key>
-    <string>17</string>
+    <string>$APP_BUILD</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.6.0</string>
+    <string>$APP_VERSION</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleExecutable</key>

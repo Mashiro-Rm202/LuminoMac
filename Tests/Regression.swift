@@ -33,7 +33,10 @@ private final class MockHTTP: URLProtocol {
         case "/Shows/series/Episodes":
             precondition(url.query?.contains("SeasonId") != true)
             body = #"{"Items":[{"Id":"e1","Name":"one","Type":"Episode","ParentIndexNumber":1},{"Id":"e2","Name":"two","Type":"Episode","ParentIndexNumber":1},{"Id":"e2","Name":"two","Type":"Episode","ParentIndexNumber":1},{"Id":"e3","Name":"three","Type":"Episode","ParentIndexNumber":2}]}"#
-        case "/Users/u/Views":
+        case "/Users/partial/Items/Latest", "/Users/partial/Items/Resume":
+            status = 403
+            body = "{}"
+        case "/Users/u/Views", "/Users/partial/Views":
             body = #"{"Items":[{"Id":"lib","Name":"Movie"}]}"#
         case "/Users/u/Items/Latest":
             Thread.sleep(forTimeInterval: 0.10)
@@ -93,6 +96,7 @@ struct Regression {
         let backup = directory.appendingPathComponent("store.backup.json")
         let original = open()
         original.servers = [server]
+        original.history = [try JSONDecoder().decode(WatchHistoryEntry.self, from: Data(#"{"id":"kept","positionSeconds":42}"#.utf8))]
         original.preferences.danmaku.appSecret = "fixture-secret"
         try original.flushSavesSync()
         let originalBytes = try Data(contentsOf: primary)
@@ -119,6 +123,40 @@ struct Regression {
         try Data(modified.utf8).write(to: primary)
         precondition(open().isStoreWriteBlocked)
         try bytes.write(to: primary)
+        do {
+            // Recovery copies keep their credential alive. Isolate them from the
+            // normal disable-and-cleanup case below.
+            let recovery = directory.appendingPathComponent("recovery")
+            try FileManager.default.createDirectory(at: recovery, withIntermediateDirectories: true)
+            let primary = recovery.appendingPathComponent("store.json")
+            let backup = recovery.appendingPathComponent("store.backup.json")
+            try mirror.write(to: backup)
+            func reopen() -> AppStore { AppStore(storageDirectory: recovery, client: api, credentials: memory) }
+            var fields = try JSONSerialization.jsonObject(with: bytes) as! [String: Any]
+            fields.removeValue(forKey: "history")
+            fields["recentSearches"] = ["fresh"]
+            let incomplete = try JSONSerialization.data(withJSONObject: fields)
+            try incomplete.write(to: primary)
+            let recovered = reopen()
+            precondition(!recovered.isStoreWriteBlocked && recovered.protectsCredentials)
+            precondition(recovered.history.first?.id == "kept" && recovered.recentSearches == ["fresh"])
+            precondition(recovered.servers.first?.accessToken == server.accessToken)
+            fields["credentialID"] = UUID().uuidString
+            try JSONSerialization.data(withJSONObject: fields).write(to: primary)
+            precondition(reopen().isStoreWriteBlocked)
+            try bytes.write(to: primary)
+            try incomplete.write(to: backup)
+            let withPartialBackup = reopen()
+            precondition(!withPartialBackup.isStoreWriteBlocked && withPartialBackup.history.count == 1)
+            try mirror.write(to: backup)
+            var empty = try JSONSerialization.jsonObject(with: bytes) as! [String: Any]
+            empty["history"] = []
+            try JSONSerialization.data(withJSONObject: empty).write(to: primary)
+            let cleared = reopen()
+            precondition(!cleared.isStoreWriteBlocked && cleared.history.isEmpty)
+            try bytes.write(to: primary)
+            print("PASS protected partial recovery, credential mismatch, incomplete backup and explicit empty history")
+        }
         let restored = open()
         precondition(restored.protectsCredentials && restored.servers.first?.accessToken == server.accessToken)
         precondition(restored.preferences.danmaku.appSecret == "fixture-secret")
@@ -212,6 +250,31 @@ struct Regression {
         let a = EmbyServer(name: "a", baseURL: "https://media.test", username: "demo", accessToken: "fake", userId: "u", allowInsecureTLS: true)
         try checkPrivateStore(root.appendingPathComponent("credentials"), server: a, api: api)
         do {
+            let dir = root.appendingPathComponent("archive")
+            let owner = AppStore(storageDirectory: dir, client: api)
+            owner.servers = [a]
+            owner.activeServerId = a.id
+            let old = try JSONDecoder().decode(WatchHistoryEntry.self, from: Data(#"{"id":"old","itemType":"Episode","serverId":"\#(a.id.uuidString)","positionSeconds":60}"#.utf8))
+            let local = try JSONDecoder().decode(WatchHistoryEntry.self, from: Data(#"{"id":"local","itemType":"Local"}"#.utf8))
+            owner.history = [old, local]
+            precondition(owner.historyEntries(archived: false).count == 2)
+            let replacement = EmbyServer(name: "b", baseURL: a.baseURL, username: "b", accessToken: "fixture", userId: "partial")
+            owner.addOrUpdateServer(replacement, replacing: a.id)
+            try owner.flushSavesSync()
+            let reopened = AppStore(storageDirectory: dir, client: api)
+            precondition(reopened.historyEntries(archived: true).map(\.id) == ["old"])
+            precondition(reopened.historyEntries(archived: false).map(\.id) == ["local"])
+            reopened.clearHistory(ids: ["local"])
+            try reopened.flushSavesSync()
+            precondition(reopened.history.first?.id == "old" && reopened.history.count == 1)
+            let saved = try await api.fetchItemDetail(server: a, itemId: "e1")
+            reopened.resumeItems = [saved]
+            await reopened.refreshHome()
+            precondition(reopened.homeError?.contains("继续观看") == true && reopened.homeError?.contains("Movie") == true)
+            precondition(reopened.resumeItems.first?.id == saved.id)
+            print("PASS account replacement archive, scoped clear and partial home failure")
+        }
+        do {
             let paged = AppStore(storageDirectory: root.appendingPathComponent("favorites"), client: api)
             var server = a
             server.userId = "paged-user"
@@ -221,7 +284,11 @@ struct Regression {
             precondition(paged.hasMoreFavorites && paged.favoriteItems.count == 2)
             await paged.refreshFavorites(more: true)
             precondition(!paged.hasMoreFavorites && paged.favoriteItems.map(\.id) == ["one", "two", "three"])
-            print("PASS short favorites pages with server count")
+            let first = try await api.fetchBoxSetPage(server: server, boxSetId: "box", start: 0)
+            let more = try await api.fetchBoxSetPage(server: server, boxSetId: "box", start: first.nextOffset)
+            precondition(first.hasMore && first.nextOffset == 2 && more.items.first?.id == "three" && !more.hasMore)
+            precondition(SearchScope.all.embyItemTypes.contains("Video") && SearchScope.movies.embyItemTypes.contains("Video"))
+            print("PASS short favorites and collection pages with server count, video search")
         }
         let item = try await api.fetchItemDetail(server: a, itemId: "a")
         let info = try await api.resolvePlayback(server: a, item: item)
@@ -290,6 +357,22 @@ struct Regression {
             precondition(redirect("http://192.168.1.25:8097/poster?token=fixture") == nil)
             precondition(redirect("http://192.168.1.26:8097/poster") == nil)
             precondition(!SystemProxyDetector.isLANHost("10.untrusted.test"))
+            precondition(redirect("HTTP://192.168.1.25:8097/poster") != nil)
+            let web = URL(string: "https://media.test/image")!
+            let publicPolicy = OriginPolicy(web, allowSelfSigned: false, allowsPublicRedirect: true)
+            for host in ["nas", "100.64.0.1", "169.254.1.9", "[fd00::1]", "[fe80::1]", "[::ffff:127.0.0.1]", "[::1]"] {
+                precondition(SystemProxyDetector.isLocalOrPrivateHost(host), host)
+                let destination = URL(string: "https://\(host)/image")!
+                precondition(publicPolicy.redirected(URLRequest(url: destination), from: web) == nil)
+            }
+            for rule in ["*", ".test", "*.test", "example.test,media.test:443"] {
+                precondition(SystemProxyDetector.bypassesProxy(web, exceptions: [rule]))
+            }
+            precondition(!SystemProxyDetector.bypassesProxy(web, exceptions: ["edia.test", "media.test:8080"]))
+            precondition(SystemProxyDetector.bypassesProxy(URL(string: "https://203.0.113.1")!, exceptions: ["203.0.113.0/24"]))
+            precondition(SystemProxyDetector.needsHTTPWarning(nas))
+            precondition(!SystemProxyDetector.needsHTTPWarning(URL(string:"http://[::1]:8000")))
+            print("PASS proxy exceptions, private literals, HTTP consent and redirect boundaries")
             print("PASS session reporting, ticks, path and LAN redirect isolation")
         }
         precondition(!EmbyClient.hasPlaybackInfoError(nil) && !EmbyClient.hasPlaybackInfoError(NSNull()))
@@ -491,6 +574,31 @@ struct Regression {
         precondition(SystemProxyDetector.mpvCompatibleHTTPProxy("http://127.0.0.1:7890") == "http://127.0.0.1:7890")
         precondition(SystemProxyDetector.mpvCompatibleHTTPProxy("socks5://127.0.0.1:7891") == nil)
 
+        // A local stub verifies the real Process and Pipe paths without network access.
+        do {
+            let fixture = root.appendingPathComponent("resolver")
+            try """
+            #!/bin/sh
+            test "$1" = "--ignore-config" && test "$2" = "--no-exec" || exit 1
+            case "$*" in
+              *large-out*) exec /usr/bin/head -c 16777217 /dev/zero ;;
+              *large-err*) exec /usr/bin/head -c 524289 /dev/zero >&2 ;;
+              *) printf '%s' '{"title":"ok"}' ;;
+            esac
+            """.write(to: fixture, atomically: true, encoding: .utf8)
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fixture.path)
+            for name in ["ok", "large-err", "large-out"] {
+                do {
+                    let output = try await StreamResolver.runYtDlp(executablePath: fixture.path,
+                        url: URL(string: "https://media.test/\(name)")!, quality: .best,
+                        proxy: nil, referer: nil, userAgent: nil)
+                    precondition(name == "ok" && String(decoding: output, as: UTF8.self).contains("ok"))
+                } catch StreamResolverError.ytDlpFailed(let message) {
+                    precondition(name != "ok" && message.contains("过大"))
+                }
+            }
+            print("PASS isolated resolver arguments and bounded stdout/stderr")
+        }
         let dashJSON = #"""
         {
           "title": "MrBeast 1080P Test",
@@ -501,7 +609,7 @@ struct Regression {
               "url": "https://rr1.googlevideo.com/videoplayback?id=v1",
               "vcodec": "vp9",
               "acodec": "none",
-              "http_headers": {"User-Agent": "TestUA", "Accept-Encoding": "gzip"}
+              "http_headers": {"User-Agent": "TestUA", "Accept-Encoding": "gzip", "Cookie": "fixture", "Authorization": "fixture"}
             },
             {
               "url": "https://rr1.googlevideo.com/videoplayback?id=a1",
@@ -532,9 +640,11 @@ struct Regression {
         precondition(parsedDash.externalAudioURL?.absoluteString.contains("id=a1") == true)
         precondition(parsedDash.headers["User-Agent"] == "CustomUAInjected: bad" && parsedDash.headers.keys.filter { $0.lowercased() == "user-agent" }.count == 1)
         precondition(parsedDash.headers["Accept-Encoding"] == nil)
+        precondition(parsedDash.headers["Cookie"] == nil && parsedDash.headers["Authorization"] == nil)
         precondition(!parsedDash.isLive && parsedDash.duration == 912)
         precondition(parsedDash.externalSubtitles.count == 2 && parsedDash.externalSubtitles.first?.fileExtension == "vtt")
-        precondition(parsedDash.httpProxy == "http://127.0.0.1:7890")
+        let bypassCDN = SystemProxyDetector.bypassesProxy(parsedDash.streamURL)
+        precondition(parsedDash.httpProxy == (bypassCDN ? nil : "http://127.0.0.1:7890"))
         precondition(StreamResolver.extractShareURL(from: "【野兽先生】 https://b23.tv/abc123 很好看") == "https://b23.tv/abc123")
         precondition(StreamResolver.extractShareURL(from: "file:///etc/passwd") == nil)
 
@@ -672,6 +782,16 @@ struct Regression {
 
         let dm = DanmakuService(session: session)
         var settings = DanmakuSettings()
+        let blocked = await dm.searchCandidates(keyword: "A", episodeNumber: 12, settings: settings)
+        precondition(blocked.candidates.isEmpty && !blocked.warnings.isEmpty)
+        settings.customApiURL = "http://nas/api/v2"
+        precondition(!settings.permitsEndpoint)
+        settings.confirmedHTTPHost = settings.httpHost
+        precondition(settings.permitsEndpoint)
+        settings.customApiURL = "http://nas:8080/api/v2"
+        precondition(!settings.permitsEndpoint)
+        settings.customApiURL = "https://api.dandanplay.net"
+        settings.onlineMatching = true
         settings.sourceMode = .dandanplay
         precondition(settings.needsOfficialCredentials)
         settings.customApiURL = "https://media.test"
@@ -685,6 +805,14 @@ struct Regression {
             ("[Group] Title [07][HEVC-10bit 1080p].mkv", 7, "Title"),
             ("[Group] Name - 12v2 [1080P][Baha].mp4", 12, "Name"),
             ("Title EP21.mp4", 21, "Title"),
+            ("[组][葬送的芙莉莲][第01话][1080p].mkv", 1, "葬送的芙莉莲"),
+            ("【组】【番剧】第01话【1080p】.mkv", 1, "番剧"),
+            ("[Group][Title][S02E03][1080p].mkv", 3, "Title"),
+            ("[Group][Title][E03][1080p].mkv", 3, "Title"),
+            ("Title EP03v2.mkv", 3, "Title"),
+            ("Title Season 2 Episode 3.mkv", 3, "Title"),
+            ("Title 2x03.mkv", 3, "Title"),
+            ("动画 第2季 第3集.mkv", 3, "动画"),
             ("Show_S02E03_720p.mkv", 3, "Show"),
             ("第04集 中文剧.mkv", 4, "中文剧"),
             ("动画 第 5 话.mkv", 5, "动画"),
@@ -698,6 +826,9 @@ struct Regression {
         }
         precondition(DanmakuService.extractSeasonAndEpisode(from: "Movie (2024) [E012].mkv").episode == nil)
         precondition(DanmakuService.extractSeasonAndEpisode(from: "Film (2025) [2160p].mp4").episode == nil)
+        precondition(DanmakuService.extractSeasonAndEpisode(from: "Show 2x03").season == 2)
+        precondition(DanmakuService.extractSeasonAndEpisode(from: "Movie 1920x1080").episode == nil)
+        precondition(DanmakuService.cleanTitleForSearch("Title.2024.1080p.WEB-DL.x265-GROUP.mkv") == "Title")
         let packed = Data([171, 168, 24, 217, 0, 0])
         precondition(dm.streamInflate(packed, limit: 256) == Data(repeating: 120, count: 256))
         precondition(dm.streamInflate(packed, limit: 255) == nil)
@@ -719,6 +850,23 @@ struct Regression {
             let layout = DanmakuOverlayView.runLayoutStage(filtered: filtered, canvasSize: CGSize(width: 1280, height: 720), fontSize: 22, scrollDur: 9, areaRatio: 0.25)
             precondition(layout.items.count == 5 && Set(layout.items.map(\.lane)).count == 5)
         }
+        let mixed = [DanmakuMode.scroll, .top, .bottom].enumerated().map { index, mode in
+            DanmakuComment(id: String(index), time: 3 + Double(index), mode: mode, colorHex: 0, text: "test", source: "test")
+        }
+        let inputs = DanmakuOverlayView.runFilterStage(comments: mixed, keywords: [], regexPatterns: [])
+        let full = DanmakuOverlayView.runLayoutStage(filtered: inputs, canvasSize: CGSize(width: 800, height: 300), fontSize: 22, scrollDur: 9, areaRatio: 1)
+        precondition(full.items.count == 3 && full.items[0].lane != full.items[1].lane)
+        for hud in [true, false] {
+            let bottom = DanmakuOverlayView.bottomRow(300, 22 * 1.32, hud) - full.items[2].lane
+            precondition(!full.items.prefix(2).contains { $0.lane == bottom })
+        }
+        let top = DanmakuOverlayView.runLayoutStage(filtered: inputs, canvasSize: CGSize(width: 800, height: 300), fontSize: 22, scrollDur: 9, areaRatio: 1, modes: (false, true, false))
+        precondition(top.items.count == 1 && top.items[0].lane == 0)
+        var tiny = DanmakuService.CommentBudget(remainingRows: 1, remainingBytes: 1)
+        precondition(!tiny.accept(mixed[0]))
+        var budget = DanmakuService.CommentBudget(remainingRows: 1, remainingBytes: 128)
+        precondition(budget.accept(mixed[0]) && !budget.accept(mixed[1]))
+        print("PASS mixed danmaku lanes, filters, privacy gating and aggregate budget")
         print("PASS episode matching, failed segments, blacklist and lane saturation")
 
         try await DanmakuRegression.run()

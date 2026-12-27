@@ -12,7 +12,7 @@ enum SearchScope: String, CaseIterable, Identifiable {
     var label: String {
         switch self {
         case .all: return "全部"
-        case .movies: return "电影"
+        case .movies: return "电影与视频"
         case .series: return "剧集"
         case .collections: return "合集"
         case .episodes: return "单集"
@@ -21,8 +21,8 @@ enum SearchScope: String, CaseIterable, Identifiable {
 
     var embyItemTypes: String {
         switch self {
-        case .all: return "Series,Movie,BoxSet"
-        case .movies: return "Movie"
+        case .all: return "Series,Movie,BoxSet,Video"
+        case .movies: return "Movie,Video"
         case .series: return "Series"
         case .collections: return "BoxSet"
         case .episodes: return "Episode"
@@ -32,7 +32,7 @@ enum SearchScope: String, CaseIterable, Identifiable {
     var unitLabel: String {
         switch self {
         case .all: return "条结果"
-        case .movies: return "部电影"
+        case .movies: return "部影片"
         case .series: return "部剧集"
         case .collections: return "个合集"
         case .episodes: return "集"
@@ -263,7 +263,7 @@ final class SearchSession: ObservableObject {
                     server: server,
                     term: term,
                     parentId: activeLibrary,
-                    types: "Movie",
+                    types: SearchScope.movies.embyItemTypes,
                     sortBy: activeSort.sortBy,
                     sortOrder: activeSort.sortOrder,
                     startIndex: 0,
@@ -316,7 +316,7 @@ final class SearchSession: ObservableObject {
                     mLower = res.isLowerBound
                     mMore = res.hasMore
                 case .failure(let err):
-                    failedBuckets.append("电影")
+                    failedBuckets.append("电影与视频")
                     firstErrorMessage = firstErrorMessage ?? err.localizedDescription
                 }
 
@@ -861,7 +861,7 @@ struct SearchView: View {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(palette.secondaryText)
-                TextField("搜索电影、剧集、番剧、合集名称...", text: $session.query)
+                TextField("搜索电影与视频、剧集、番剧、合集名称...", text: $session.query)
                     .textFieldStyle(.plain)
                     .font(.system(size: 15))
                     .foregroundStyle(palette.foreground)
@@ -1065,7 +1065,7 @@ struct SearchView: View {
             if !session.movieItems.isEmpty {
                 VStack(alignment: .leading, spacing: 14) {
                     SectionHeaderBar(
-                        title: "电影",
+                        title: "电影与视频",
                         subtitle: session.movieHasMore ? "已显示 \(session.movieItems.count) 部（共 \(session.movieTotal)\(session.movieLowerBound ? "+" : "") 部）" : "共 \(session.movieTotal)\(session.movieLowerBound ? "+" : "") 部",
                         actionTitle: (session.movieHasMore || session.movieTotal > session.movieItems.count) ? "查看全部" : nil
                     ) {
@@ -1092,7 +1092,7 @@ struct SearchView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     SectionHeaderBar(
                         title: "单集匹配",
-                        subtitle: "未找到同名剧集或电影，为你展示匹配的 \(session.fallbackEpisodeTotal)\(session.fallbackEpisodeLowerBound ? "+" : "") 个单集",
+                        subtitle: "未找到同名剧集或影片，为你展示匹配的 \(session.fallbackEpisodeTotal)\(session.fallbackEpisodeLowerBound ? "+" : "") 个单集",
                         actionTitle: (session.fallbackEpisodeHasMore || session.fallbackEpisodeTotal > session.fallbackEpisodeItems.count) ? "查看全部" : nil
                     ) {
                         session.scope = .episodes
@@ -1106,7 +1106,7 @@ struct SearchView: View {
     private var groupedSummaryText: String {
         var parts: [String] = []
         if session.seriesTotal > 0 { parts.append("\(session.seriesTotal)\(session.seriesLowerBound ? "+" : "") 部剧集") }
-        if session.movieTotal > 0 { parts.append("\(session.movieTotal)\(session.movieLowerBound ? "+" : "") 部电影") }
+        if session.movieTotal > 0 { parts.append("\(session.movieTotal)\(session.movieLowerBound ? "+" : "") 部影片") }
         if session.collectionTotal > 0 { parts.append("\(session.collectionTotal)\(session.collectionLowerBound ? "+" : "") 个合集") }
         if parts.isEmpty && session.fallbackEpisodeTotal > 0 {
             parts.append("\(session.fallbackEpisodeTotal)\(session.fallbackEpisodeLowerBound ? "+" : "") 个单集")
@@ -1260,10 +1260,10 @@ struct SearchView: View {
                 Image(systemName: "sparkles.tv")
                     .font(.system(size: 36))
                     .foregroundStyle(palette.tertiaryText)
-                Text("输入关键词检索「\(store.activeServer?.name ?? "Emby")」中的剧集、电影与合集")
+                Text("输入关键词检索「\(store.activeServer?.name ?? "Emby")」中的剧集、影片与合集")
                     .font(.system(size: 14, weight: .medium))
                     .foregroundStyle(palette.secondaryText)
-                Text("默认按剧集与电影分组展示，避免长篇番单集刷屏；也可切换到「单集」查找特定分集")
+                Text("默认按剧集、影片和合集分组展示。切换到「单集」可查找特定分集")
                     .font(.system(size: 12.5))
                     .foregroundStyle(palette.tertiaryText)
             }

@@ -75,6 +75,11 @@ struct NetworkCheck {
             player.errorMessage != nil && player.timePos == beforeFailure && player.timelineID == beforeID &&
                 player.failedTarget == 165 && player.pauseIntent && !player.isBuffering
         }
+        guard player.retryPosition == 165 else { exit(31) }
+        player.load(url: url("good"), startPosition: player.retryPosition, useRanges: true, paused: player.pauseIntent)
+        try await waitFor("manual retry at failed target with pause intent") {
+            player.errorMessage == nil && player.pendingPosition == nil && player.isPaused && abs(player.timePos - 165) < 1.5
+        }
         player.load(url: url("blocked"), useRanges: true)
         try await Task.sleep(nanoseconds: 180_000_000)
         let start = Date()

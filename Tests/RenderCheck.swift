@@ -212,7 +212,7 @@ struct EpisodeTestButton: PrimitiveButtonStyle {
         }
     }
 
-    @MainActor private static func checkWindow(_ stream: URL, hdr: URL) async throws {
+    @MainActor private static func checkWindow(_ stream: URL, hdr: URL, live: Bool = false) async throws {
         _ = NSApplication.shared
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("lumino-window-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -230,7 +230,7 @@ struct EpisodeTestButton: PrimitiveButtonStyle {
         } else {
             store.activePlayback = PlaybackRequest(title: "Window test", seriesTitle: nil, seasonNumber: nil,
                 episodeNumber: nil, streamURL: stream, headers: [:], allowInsecureTLS: false,
-                startPosition: 0, durationHint: 0, isLocal: false, localFilePath: nil, server: nil,
+                startPosition: 0, durationHint: 0, isLocal: false, isLive: live, localFilePath: nil, server: nil,
                 embyItem: nil, mediaSourceId: nil, externalSubtitles: [], playlist: [], currentIndex: 0)
         }
         let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 860, height: 520),
@@ -270,6 +270,18 @@ struct EpisodeTestButton: PrimitiveButtonStyle {
                 return host.bounds.size == size && host.metalLayer.drawableSize == target && output == target
             }
             print("PASS window", size, "VO", await player.outputPixelSize(), player.isPaused ? "paused" : "playing")
+        }
+        if live {
+            try await waitFor("natural live EOF") { player.isAtEOF || player.errorMessage != nil }
+            guard player.isAtEOF, player.errorMessage == nil, store.history.isEmpty else { exit(42) }
+            let epoch = player.timelineID
+            NSApp.sendEvent(key(49))
+            try await waitFor("reconnect live stream") {
+                player.timelineID > epoch && player.hasLoadedFile && !player.isAtEOF && player.timePos > 0
+            }
+            guard player.errorMessage == nil, store.history.isEmpty else { exit(43) }
+            print("PASS natural live EOF and reconnect without false completion")
+            return
         }
         let count = player.observedSeekCount
         try await size(CGSize(width: 1080, height: 650))
@@ -432,6 +444,8 @@ struct EpisodeTestButton: PrimitiveButtonStyle {
             try await makeSampleMP4(at: sample, width: 160, height: 90, frameCount: 600)
             try await checkWindow(sample, hdr: hdrSample)
         }
+
+        try await checkWindow(sdrSample, hdr: hdrSample, live: true)
 
         // 3. Test unified Metal/Vulkan gpu-next + VideoToolbox + all 4 upscaling modes + live SDR <-> HDR10 EDR switching
         weak var weakLayerHDR: LuminoMetalLayer?

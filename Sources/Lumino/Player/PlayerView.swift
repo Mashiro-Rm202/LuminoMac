@@ -14,6 +14,14 @@ enum PlayerSidePanel: Equatable {
 struct PlayerView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.luminoPalette) private var palette
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    private func hudBackground(_ material: Material = .ultraThin) -> AnyShapeStyle {
+        if reduceTransparency || store.preferences.reduceTransparency {
+            return AnyShapeStyle(Color(white: 0.10))
+        }
+        return AnyShapeStyle(material)
+    }
 
     let request: PlaybackRequest
     let onClose: () -> Void
@@ -155,7 +163,7 @@ struct PlayerView: View {
                         withAnimation(.easeOut(duration: 0.2)) { activePanel = .none }
                     } else {
                         cancelNextEpisodeCountdown()
-                        mpv.togglePlayPause()
+                        togglePlayback()
                         showOSD(mpv.pauseIntent ? "已暂停" : "继续播放")
                     }
                     wakeControls()
@@ -187,7 +195,7 @@ struct PlayerView: View {
                 }
                 .padding(.horizontal, 22)
                 .padding(.vertical, 16)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .background(hudBackground(), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(.white.opacity(0.14), lineWidth: 1))
             }
 
@@ -202,7 +210,7 @@ struct PlayerView: View {
                         .foregroundStyle(.white)
                         .multilineTextAlignment(.center)
                     if !currentRequest.isLocal, currentRequest.httpProxy == nil,
-                       !SystemProxyDetector.isLocalOrPrivateHost(currentRequest.streamURL.host ?? ""),
+                       !SystemProxyDetector.bypassesProxy(currentRequest.streamURL),
                        SystemProxyDetector.currentProxyURL()?.lowercased().hasPrefix("socks") == true {
                         Text("检测到 SOCKS 代理。视频正在直连，如需代理请启用 HTTP 或混合端口。")
                             .font(.caption).foregroundStyle(palette.warning)
@@ -234,7 +242,7 @@ struct PlayerView: View {
                 }
                 .padding(24)
                 .frame(maxWidth: 480)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .background(hudBackground(.regular), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(.white.opacity(0.18), lineWidth: 1))
             }
 
@@ -246,7 +254,7 @@ struct PlayerView: View {
                         .foregroundStyle(.white)
                         .padding(.horizontal, 18)
                         .padding(.vertical, 9)
-                        .background(.ultraThinMaterial, in: Capsule())
+                        .background(hudBackground(), in: Capsule())
                         .overlay(Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 1))
                         .padding(.top, 78)
                     Spacer()
@@ -298,7 +306,7 @@ struct PlayerView: View {
                     }
                     .padding(.horizontal, 18)
                     .padding(.vertical, 12)
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .background(hudBackground(), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(.white.opacity(0.18), lineWidth: 1))
                     .padding(.bottom, 118)
                 }
@@ -313,6 +321,16 @@ struct PlayerView: View {
                     bottomControlCapsule
                 }
                 .transition(.opacity.animation(.easeInOut(duration: 0.22)))
+            }
+
+            if isHUDVisible && activePanel == .none && store.preferences.danmaku.enabled &&
+                store.preferences.danmaku.onlineMatching == nil && !currentRequest.isRemoteStream &&
+                danmakuComments.isEmpty && mpv.errorMessage == nil {
+                VStack {
+                    danmakuPrivacy.padding(14).frame(maxWidth: 460)
+                        .background(hudBackground(.regular), in: RoundedRectangle(cornerRadius: 14))
+                    Spacer()
+                }.padding(.top, 86)
             }
 
             // Floating Side Panel (Tracks / Danmaku / Episodes / Stats)
@@ -341,9 +359,9 @@ struct PlayerView: View {
                 guard isPlayerAlive else { return }
                 switch action {
                 case .play:
-                    if mpv.isAtEOF { mpv.togglePlayPause() } else { mpv.setPaused(false) }
+                    if mpv.isAtEOF { togglePlayback() } else { mpv.setPaused(false) }
                 case .pause: mpv.setPaused(true)
-                case .toggle: mpv.togglePlayPause()
+                case .toggle: togglePlayback()
                 case .previous: if hasPreviousEpisode { playEpisode(at: episodes.index - 1) }
                 case .next: if hasNextEpisode { playEpisode(at: episodes.index + 1) }
                 }
@@ -369,7 +387,22 @@ struct PlayerView: View {
         .onChange(of: store.preferences.prefetchNextEpisode) { _, enabled in
             if !enabled { clearPreview() }
         }
+        .onChange(of: store.preferences.danmaku.onlineMatching) { _, allowed in
+            if allowed != true {
+                _ = beginDanmakuOperation()
+                isLoadingDanmaku = false
+                danmakuCandidates = []
+                danmakuStatusText = "联网匹配已关闭，可导入本地弹幕"
+            } else if store.preferences.danmaku.enabled && !currentRequest.isRemoteStream && danmakuComments.isEmpty {
+                startDanmakuSearch(keyword: danmakuSearchQuery, autoLoadBest: true)
+            }
+        }
         .onChange(of: store.preferences.danmaku.enabled) { _, enabled in
+            if !enabled && isLoadingDanmaku {
+                _ = beginDanmakuOperation()
+                isLoadingDanmaku = false
+                danmakuStatusText = "弹幕已关闭"
+            }
             if enabled && !isLoadingDanmaku && danmakuComments.isEmpty && !currentRequest.isRemoteStream {
                 startDanmakuSearch(keyword: danmakuSearchQuery, autoLoadBest: true)
             }
@@ -465,7 +498,7 @@ struct PlayerView: View {
                 .foregroundStyle(.white)
                 .padding(.horizontal, 13)
                 .padding(.vertical, 7)
-                .background(.ultraThinMaterial, in: Capsule())
+                .background(hudBackground(), in: Capsule())
                 .overlay(Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 1))
             }
             .buttonStyle(.plain)
@@ -563,7 +596,7 @@ struct PlayerView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .help("快速选集 (E)")
+                    .accessibilityLabel("快速选集").help("快速选集 (E)")
                 }
 
                 // Media stats
@@ -573,7 +606,7 @@ struct PlayerView: View {
                     topIconChip(icon: "gauge.with.dots.needle.67percent", label: nil, panelOpen: activePanel == .stats)
                 }
                 .buttonStyle(.plain)
-                .help("实时播放统计")
+                .accessibilityLabel("实时播放统计").help("实时播放统计")
             }
         }
         .padding(.horizontal, 22)
@@ -621,7 +654,7 @@ struct PlayerView: View {
                 Capsule().fill(Color.white.opacity(0.95))
             } else {
                 Capsule()
-                    .fill(.ultraThinMaterial)
+                    .fill(hudBackground())
                     .overlay(Capsule().fill(Color.black.opacity(0.34)))
             }
         }
@@ -794,12 +827,13 @@ struct PlayerView: View {
                                 .font(.system(size: 16))
                                 .foregroundStyle(.white.opacity(0.88))
                         }
+                        .accessibilityLabel("快退十秒")
                         .buttonStyle(.plain)
                     }
 
                     Button {
                         cancelNextEpisodeCountdown()
-                        mpv.togglePlayPause()
+                        togglePlayback()
                     } label: {
                         Image(systemName: mpv.isPaused ? "play.fill" : "pause.fill")
                             .font(.system(size: 17, weight: .bold))
@@ -808,6 +842,7 @@ struct PlayerView: View {
                             .background(Color.white.opacity(0.96), in: Circle())
                             .shadow(color: .black.opacity(0.35), radius: 8)
                     }
+                    .accessibilityLabel(mpv.isPaused ? "播放" : "暂停")
                     .buttonStyle(.plain)
 
                     if canSeek {
@@ -820,6 +855,7 @@ struct PlayerView: View {
                                 .font(.system(size: 16))
                                 .foregroundStyle(.white.opacity(0.88))
                         }
+                        .accessibilityLabel("快进十秒")
                         .buttonStyle(.plain)
                     }
 
@@ -847,7 +883,7 @@ struct PlayerView: View {
                         Circle()
                             .fill(Color.red)
                             .frame(width: 7, height: 7)
-                        Text("直播中")
+                        Text(playbackPhase == .ended ? "已结束" : "直播中")
                             .font(.system(size: 12.5, weight: .semibold))
                             .foregroundStyle(.white.opacity(0.92))
                     }
@@ -875,6 +911,7 @@ struct PlayerView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(store.preferences.danmaku.enabled ? "关闭弹幕" : "开启弹幕")
                     .help(store.preferences.speedShortcuts ? "开关弹幕" : "开关弹幕 (D)")
 
                     // Volume
@@ -888,6 +925,7 @@ struct PlayerView: View {
                                 .frame(width: 20, height: 24)
                                 .contentShape(Rectangle())
                         }
+                        .accessibilityLabel(mpv.isMuted ? "取消静音" : "静音")
                         .buttonStyle(.plain)
 
                         Slider(
@@ -903,6 +941,7 @@ struct PlayerView: View {
                         )
                         .tint(palette.primary)
                         .frame(width: 78)
+                        .accessibilityLabel("音量")
                     }
 
                     // Playback speed (fixed-width pill & fixed 2-decimal readout so adjacent volume never shifts)
@@ -923,7 +962,7 @@ struct PlayerView: View {
                             .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                     }
                     .buttonStyle(.plain)
-                    .help("播放速度")
+                    .accessibilityLabel("播放速度").help("播放速度")
                     .popover(isPresented: $showSpeedPopover, arrowEdge: .top) {
                         speedMenu
                     }
@@ -941,7 +980,7 @@ struct PlayerView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .help("画面比例")
+                    .accessibilityLabel("画面比例").help("画面比例")
                     .popover(isPresented: $showAspectPopover, arrowEdge: .top) {
                         VStack(spacing: 4) {
                             ForEach(VideoAspectMode.allCases) { mode in
@@ -981,7 +1020,7 @@ struct PlayerView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .help("切换全屏 (F)")
+                    .accessibilityLabel("切换全屏").help("切换全屏 (F)")
                 }
             }
         }
@@ -989,7 +1028,7 @@ struct PlayerView: View {
         .padding(.vertical, 14)
         .background {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(.ultraThinMaterial)
+                .fill(hudBackground())
                 .overlay(
                     RoundedRectangle(cornerRadius: 18, style: .continuous)
                         .fill(Color.black.opacity(0.36))
@@ -1085,7 +1124,7 @@ struct PlayerView: View {
         .frame(width: 340)
         .background {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(.regularMaterial)
+                .fill(hudBackground(.regular))
                 .overlay(
                     RoundedRectangle(cornerRadius: 16, style: .continuous)
                         .fill(Color.black.opacity(0.42))
@@ -1257,6 +1296,8 @@ struct PlayerView: View {
                     .onChange(of: store.preferences.danmaku.enabled) { _, _ in store.saveToDisk() }
             }
 
+            danmakuPrivacy
+
             // Status card
             HStack(spacing: 8) {
                 if isLoadingDanmaku {
@@ -1269,7 +1310,7 @@ struct PlayerView: View {
                     .font(.system(size: 12))
                     .foregroundStyle(.white.opacity(0.85))
                 Spacer()
-                Button("导入 XML") {
+                Button("导入文件") {
                     pickLocalDanmakuFile()
                 }
                 .font(.system(size: 11.5, weight: .semibold))
@@ -1279,68 +1320,70 @@ struct PlayerView: View {
             .padding(10)
             .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
 
-            // Manual search
-            VStack(alignment: .leading, spacing: 8) {
-                Text("手动搜索 / 切换弹幕源")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.65))
-                HStack(spacing: 8) {
-                    TextField("输入片名关键词...", text: $danmakuSearchQuery)
-                        .textFieldStyle(.roundedBorder)
-                        .onSubmit {
+            if store.preferences.danmaku.onlineMatching == true {
+                // Manual search
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("手动搜索 / 切换弹幕源")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.65))
+                    HStack(spacing: 8) {
+                        TextField("输入片名关键词...", text: $danmakuSearchQuery)
+                            .textFieldStyle(.roundedBorder)
+                            .onSubmit {
+                                startDanmakuSearch(keyword: danmakuSearchQuery, autoLoadBest: false)
+                            }
+                        Button("搜索") {
                             startDanmakuSearch(keyword: danmakuSearchQuery, autoLoadBest: false)
                         }
-                    Button("搜索") {
-                        startDanmakuSearch(keyword: danmakuSearchQuery, autoLoadBest: false)
+                        .buttonStyle(LuminoPrimaryButtonStyle(compact: true))
                     }
-                    .buttonStyle(LuminoPrimaryButtonStyle(compact: true))
-                }
 
-                // Paste Bilibili URL
-                HStack(spacing: 8) {
-                    TextField("或粘贴 B站 BV/ep 链接...", text: $danmakuBiliURLInput)
-                        .textFieldStyle(.roundedBorder)
-                    Button("解析") {
-                        let urlStr = danmakuBiliURLInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !urlStr.isEmpty else { return }
-                        startLoadFromBilibiliLink(urlStr)
+                    // Paste Bilibili URL
+                    HStack(spacing: 8) {
+                        TextField("或粘贴 B站 BV/ep 链接...", text: $danmakuBiliURLInput)
+                            .textFieldStyle(.roundedBorder)
+                        Button("解析") {
+                            let urlStr = danmakuBiliURLInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !urlStr.isEmpty else { return }
+                            startLoadFromBilibiliLink(urlStr)
+                        }
+                        .buttonStyle(LuminoGlassButtonStyle(compact: true))
                     }
-                    .buttonStyle(LuminoGlassButtonStyle(compact: true))
-                }
 
-                if !danmakuCandidates.isEmpty {
-                    VStack(spacing: 6) {
-                        ForEach(danmakuCandidates.prefix(8)) { cand in
-                            Button {
-                                startSelectDanmakuCandidate(cand)
-                            } label: {
-                                HStack(spacing: 8) {
-                                    Text(cand.platformLabel)
-                                        .font(.system(size: 10, weight: .bold))
-                                        .foregroundStyle(palette.onPrimary)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(palette.primary, in: Capsule())
-                                    VStack(alignment: .leading, spacing: 1) {
-                                        Text(cand.title)
-                                            .font(.system(size: 12, weight: .semibold))
-                                            .foregroundStyle(.white)
-                                            .lineLimit(1)
-                                        Text(cand.subtitle)
-                                            .font(.system(size: 11))
-                                            .foregroundStyle(.white.opacity(0.65))
-                                            .lineLimit(1)
+                    if !danmakuCandidates.isEmpty {
+                        VStack(spacing: 6) {
+                            ForEach(danmakuCandidates.prefix(8)) { cand in
+                                Button {
+                                    startSelectDanmakuCandidate(cand)
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Text(cand.platformLabel)
+                                            .font(.system(size: 10, weight: .bold))
+                                            .foregroundStyle(palette.onPrimary)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(palette.primary, in: Capsule())
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(cand.title)
+                                                .font(.system(size: 12, weight: .semibold))
+                                                .foregroundStyle(.white)
+                                                .lineLimit(1)
+                                            Text(cand.subtitle)
+                                                .font(.system(size: 11))
+                                                .foregroundStyle(.white.opacity(0.65))
+                                                .lineLimit(1)
+                                        }
+                                        Spacer()
+                                        if selectedCandidateId == cand.id {
+                                            Image(systemName: "checkmark.circle.fill")
+                                                .foregroundStyle(palette.primary)
+                                        }
                                     }
-                                    Spacer()
-                                    if selectedCandidateId == cand.id {
-                                        Image(systemName: "checkmark.circle.fill")
-                                            .foregroundStyle(palette.primary)
-                                    }
+                                    .padding(8)
+                                    .background(Color.white.opacity(selectedCandidateId == cand.id ? 0.14 : 0.06), in: RoundedRectangle(cornerRadius: 9))
                                 }
-                                .padding(8)
-                                .background(Color.white.opacity(selectedCandidateId == cand.id ? 0.14 : 0.06), in: RoundedRectangle(cornerRadius: 9))
+                                .buttonStyle(.plain)
                             }
-                            .buttonStyle(.plain)
                         }
                     }
                 }
@@ -1574,16 +1617,16 @@ struct PlayerView: View {
 
     private var finishedControls: some View {
         VStack(spacing: 16) {
-            Text(switchingEpisode ? "正在切集…" : "播放结束").font(.headline)
+            Text(switchingEpisode ? "正在切集…" : (isEffectivelyLive ? "直播已结束" : "播放结束")).font(.headline)
             HStack(spacing: 12) {
                 Button("返回") { exitPlayer() }
-                Button("重播") {
+                Button(isEffectivelyLive ? "重新连接" : "重播") {
                     episodeLoadVersion += 1
                     episodeLoadTask?.cancel()
                     switchingEpisode = false
                     clearPreview()
                     skipAutoNext = false
-                    mpv.togglePlayPause()
+                    togglePlayback()
                 }
                 if canBrowseEpisodes { Button("选集") { togglePanel(.episodes) } }
                 if hasNextEpisode {
@@ -1594,7 +1637,7 @@ struct PlayerView: View {
             .buttonStyle(LuminoGlassButtonStyle(compact: true))
         }
         .padding(24)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18))
+        .background(hudBackground(), in: RoundedRectangle(cornerRadius: 18))
     }
 
     @MainActor
@@ -1842,22 +1885,28 @@ struct PlayerView: View {
         }
     }
 
+    private func togglePlayback() {
+        if playbackPhase == .ended && isEffectivelyLive { retryCurrentPlayback() }
+        else { mpv.togglePlayPause() }
+    }
+
     private func retryCurrentPlayback() {
         cancelNextEpisodeCountdown()
         let req = currentRequest
+        let resumePos = isEffectivelyLive ? 0 : mpv.retryPosition
+        let paused = !isEffectivelyLive && mpv.pauseIntent
         if req.isLocal {
-            startPlayback(for: req, resumeAt: mpv.timePos, paused: mpv.pauseIntent)
+            startPlayback(for: req, resumeAt: resumePos, paused: paused)
             return
         }
         if req.isRemoteStream {
             guard let sourceURL = req.sourceURLString else {
-                startPlayback(for: req)
+                startPlayback(for: req, resumeAt: resumePos, paused: paused)
                 return
             }
             episodeLoadVersion += 1
             let version = episodeLoadVersion
             episodeLoadTask?.cancel()
-            let resumePos = req.isLive ? 0 : (mpv.timePos)
             let qualityPref = req.qualityPreference
             let resolverMode = req.resolverMode
             let referer = req.customReferer
@@ -1901,7 +1950,7 @@ struct PlayerView: View {
                         playlist: [],
                         currentIndex: 0
                     )
-                    startPlayback(for: refreshed, preserveDanmaku: isLoadingDanmaku || !danmakuComments.isEmpty, paused: mpv.pauseIntent)
+                    startPlayback(for: refreshed, preserveDanmaku: isLoadingDanmaku || !danmakuComments.isEmpty, paused: paused)
                 } catch is CancellationError {
                     return
                 } catch {
@@ -1912,7 +1961,7 @@ struct PlayerView: View {
             return
         }
         guard let server = req.server, let item = req.embyItem else {
-            startPlayback(for: req)
+            startPlayback(for: req, resumeAt: resumePos, paused: paused)
             return
         }
 
@@ -1920,7 +1969,6 @@ struct PlayerView: View {
         episodeLoadVersion += 1
         let version = episodeLoadVersion
         episodeLoadTask?.cancel()
-        let resumePos = mpv.timePos
         let seriesTitleSnapshot = req.seriesTitle
         let preferredSourceId = req.mediaSourceId
 
@@ -1957,7 +2005,7 @@ struct PlayerView: View {
                     playlist: episodes.items,
                     currentIndex: episodes.index
                 )
-                startPlayback(for: refreshed, preserveDanmaku: isLoadingDanmaku || !danmakuComments.isEmpty, paused: mpv.pauseIntent)
+                startPlayback(for: refreshed, preserveDanmaku: isLoadingDanmaku || !danmakuComments.isEmpty, paused: paused)
             } catch is CancellationError {
                 return
             } catch {
@@ -2107,6 +2155,13 @@ struct PlayerView: View {
     private func handlePlaybackFinished(sessionId: UInt64) {
         guard isPlayerAlive, sessionId == activeSessionId, playbackPhase == .running else { return }
         let dur = mpv.duration > 0 ? mpv.duration : currentRequest.durationHint
+        if isEffectivelyLive {
+            closeCurrentPlaybackSession(markPlayed: false, refreshHome: false)
+            playbackPhase = .ended
+            updateNowPlaying()
+            wakeControls()
+            return
+        }
         guard MPVController.isNaturalEnd(position: mpv.timePos, duration: dur, live: currentRequest.isLive) else {
             closeCurrentPlaybackSession(markPlayed: false, refreshHome: false)
             mpv.reportInterruption(sessionId)
@@ -2205,7 +2260,7 @@ struct PlayerView: View {
         proxySlowMonitorTask = nil
 
         if mpv.usingRanges, currentRequest.embyItem != nil, !mpv.isAtEOF {
-            let resume = mpv.failedTarget ?? mpv.timePos
+            let resume = mpv.retryPosition
             showOSD(mpv.failedTarget == nil ? "分段读取不可用，切换兼容模式" : "切换兼容模式，重试定位")
             startPlayback(for: currentRequest, preserveDanmaku: isLoadingDanmaku || !danmakuComments.isEmpty,
                           compatibility: true, resumeAt: resume, paused: mpv.pauseIntent)
@@ -2311,7 +2366,7 @@ struct PlayerView: View {
         let req = currentRequest
         guard req.embyItem != nil, req.httpProxy == nil, !req.hasFallenBackToProxy else { return }
 
-        let resumePos = mpv.failedTarget ?? mpv.pendingPosition ?? mpv.timePos
+        let resumePos = mpv.retryPosition
         PlaybackLogger.shared.record(
             level: "INFO",
             category: "proxy-fallback",
@@ -2383,7 +2438,28 @@ struct PlayerView: View {
         isPlayerAlive && reqId == danmakuRequestId && !Task.isCancelled
     }
 
+    private var danmakuPrivacy: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("联网匹配会将片名、集号或搜索词发送给所选的第三方弹幕服务。")
+                .font(.callout)
+            HStack {
+                Button("仅本地") {
+                    store.preferences.danmaku.onlineMatching = false
+                    store.saveToDisk()
+                }.disabled(store.preferences.danmaku.onlineMatching == false)
+                Button("允许联网匹配") {
+                    store.preferences.danmaku.onlineMatching = true
+                    store.saveToDisk()
+                }.disabled(store.preferences.danmaku.onlineMatching == true)
+            }
+        }
+    }
+
     private func startDanmakuSearch(keyword: String, autoLoadBest: Bool) {
+        guard store.preferences.danmaku.onlineMatching == true else {
+            danmakuStatusText = "未开启联网匹配，可导入本地弹幕"
+            return
+        }
         let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             danmakuStatusText = "请输入片名关键词搜索弹幕"
@@ -2442,6 +2518,7 @@ struct PlayerView: View {
     }
 
     private func startSelectDanmakuCandidate(_ candidate: DanmakuCandidate) {
+        guard store.preferences.danmaku.onlineMatching == true else { return }
         let op = beginDanmakuOperation()
         let dmSettings = store.preferences.danmaku
         danmakuTask = Task {
@@ -2489,6 +2566,7 @@ struct PlayerView: View {
     }
 
     private func startLoadFromBilibiliLink(_ link: String) {
+        guard store.preferences.danmaku.onlineMatching == true else { return }
         let op = beginDanmakuOperation()
         isLoadingDanmaku = true
         danmakuStatusText = "正在解析 B站 链接..."
@@ -2825,7 +2903,7 @@ struct PlayerView: View {
             case 49: // Space
                 if !event.isARepeat {
                     cancelNextEpisodeCountdown()
-                    mpv.togglePlayPause()
+                    togglePlayback()
                     showOSD(mpv.pauseIntent ? "已暂停" : "继续播放")
                     wakeControls()
                 }

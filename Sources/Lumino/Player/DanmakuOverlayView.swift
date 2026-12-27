@@ -711,8 +711,8 @@ final class DanmakuLayerHostView: NSView {
 
             case .bottom:
                 modeAllowed = settings.allowBottom && elapsed <= fixedDur
-                let bottomInset: CGFloat = hudVisible ? 120 : 38
-                topY = size.height - bottomInset - CGFloat(item.lane + 1) * lineHeight
+                let row = DanmakuOverlayView.bottomRow(size.height, lineHeight, hudVisible) - item.lane
+                topY = 14 + CGFloat(row) * lineHeight
                 anchor = CGPoint(x: 0.5, y: 1.0)
                 if topY < 14 { continue }
             }
@@ -866,6 +866,9 @@ struct DanmakuOverlayView: View {
         .onChange(of: settings.area) { _, _ in
             scheduleLayout(debounceMs: 80)
         }
+        .onChange(of: [settings.allowScroll, settings.allowTop, settings.allowBottom]) { _, _ in
+            scheduleLayout(debounceMs: 0)
+        }
         .onChange(of: comments) { _, _ in
             scheduleFilterAndLayout(immediate: true)
         }
@@ -945,12 +948,13 @@ struct DanmakuOverlayView: View {
         }
         let size = canvasSize
         let style = layoutSettings
+        let modes = (settings.allowScroll, settings.allowTop, settings.allowBottom)
         layoutTask = Task { @MainActor in
             if debounceMs > 0 { try? await Task.sleep(nanoseconds: debounceMs * 1_000_000) }
             guard !Task.isCancelled else { return }
             let worker = Task.detached(priority: .userInitiated) {
                 Self.runLayoutStage(filtered: filtered, canvasSize: size, fontSize: style.font,
-                                    scrollDur: style.duration, areaRatio: style.area)
+                                    scrollDur: style.duration, areaRatio: style.area, modes: modes)
             }
             let result = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
             guard !Task.isCancelled, version == layoutVersion, source == filterVersion else { return }
@@ -1009,12 +1013,17 @@ struct DanmakuOverlayView: View {
     }
 
     /// Assigns real non-aliased lanes based on actual canvas dimensions and catches both entry overlap and faster-tail overtake (P2-02).
+    nonisolated static func bottomRow(_ height: CGFloat, _ lineHeight: CGFloat, _ hud: Bool) -> Int {
+        Int(floor((height - 14 - (hud ? 120 : 38)) / lineHeight)) - 1
+    }
+
     nonisolated static func runLayoutStage(
         filtered: [FilteredDanmaku],
         canvasSize: CGSize,
         fontSize: CGFloat,
         scrollDur: Double,
-        areaRatio: CGFloat
+        areaRatio: CGFloat,
+        modes: (scroll: Bool, top: Bool, bottom: Bool) = (true, true, true)
     ) -> PreparedDanmaku {
         let width = max(320, canvasSize.width)
         let height = max(240, canvasSize.height)
@@ -1027,6 +1036,10 @@ struct DanmakuOverlayView: View {
         var scrollExitAt = Array(repeating: -10000.0, count: laneCount)
         var topFreeAt = Array(repeating: -10000.0, count: laneCount)
         var bottomFreeAt = Array(repeating: -10000.0, count: laneCount)
+        // Reserve both HUD positions without re-laying out the entire video on mouse movement.
+        let bottom = bottomRow(height, lineHeight, false)
+        let lifted = bottomRow(height, lineHeight, true)
+        var fixedBottomUntil = Array(repeating: -10000.0, count: laneCount)
 
         var out: [PreparedItem] = []
         out.reserveCapacity(filtered.count)
@@ -1039,23 +1052,36 @@ struct DanmakuOverlayView: View {
 
             switch c.mode {
             case .scroll:
+                guard modes.scroll else { continue }
                 let travelToLeftEdge = Double(width / (width + estW)) * scrollDur
                 let entryClearDelay = Double(estW / (width + estW)) * scrollDur + 0.30
 
                 guard let free = (0..<laneCount).first(where: { lane in
-                    c.time >= scrollEntryFreeAt[lane] && (c.time + travelToLeftEdge) >= scrollExitAt[lane]
+                    c.time >= topFreeAt[lane] && c.time >= fixedBottomUntil[lane]
+                        && c.time >= scrollEntryFreeAt[lane] && (c.time + travelToLeftEdge) >= scrollExitAt[lane]
                 }) else { continue }
                 chosenLane = free
                 scrollEntryFreeAt[chosenLane] = c.time + entryClearDelay
                 scrollExitAt[chosenLane] = c.time + scrollDur
 
             case .top:
-                guard let free = topFreeAt.firstIndex(where: { c.time >= $0 }) else { continue }
+                guard modes.top, let free = topFreeAt.indices.first(where: {
+                    c.time >= topFreeAt[$0] && c.time >= scrollExitAt[$0] && c.time >= fixedBottomUntil[$0]
+                }) else { continue }
                 chosenLane = free
                 topFreeAt[chosenLane] = c.time + fixedDur
 
             case .bottom:
-                guard let free = bottomFreeAt.firstIndex(where: { c.time >= $0 }) else { continue }
+                guard modes.bottom else { continue }
+                func available(_ row: Int) -> Bool {
+                    !topFreeAt.indices.contains(row) || (c.time >= topFreeAt[row] && c.time >= scrollExitAt[row])
+                }
+                guard let free = bottomFreeAt.indices.first(where: {
+                    $0 <= bottom && c.time >= bottomFreeAt[$0] && available(bottom - $0) && available(lifted - $0)
+                }) else { continue }
+                for row in [bottom - free, lifted - free] where fixedBottomUntil.indices.contains(row) {
+                    fixedBottomUntil[row] = c.time + fixedDur
+                }
                 chosenLane = free
                 bottomFreeAt[chosenLane] = c.time + fixedDur
             }

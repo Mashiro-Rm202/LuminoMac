@@ -322,7 +322,9 @@ final class AppStore: ObservableObject {
             let diagnostics = StoreDecodingDiagnostics()
             if let key = StoreDecodingDiagnostics.key { decoder.userInfo[key] = diagnostics }
             var decoded = try decoder.decode(PersistedStore.self, from: data)
-            try diskWriter.hydrate(&decoded)
+            // Validate protected credentials only after all required sections are
+            // present. A partial primary must never be applied before validation.
+            if decoded.missingSections.isEmpty { try diskWriter.hydrate(&decoded) }
             decoded.droppedCorruptItemCount += diagnostics.recoveredFields
             return decoded
         } catch CocoaError.fileReadNoSuchFile {
@@ -353,7 +355,15 @@ final class AppStore: ObservableObject {
             // A downgrade must not replace a newer schema, even if it only exists in the backup.
             let backup: PersistedStore?
             do {
-                backup = try readStore(backupStoreURL)
+                let candidate = try readStore(backupStoreURL)
+                if let candidate, !candidate.missingSections.isEmpty,
+                   let primary, primary.missingSections.isEmpty, primary.droppedCorruptItemCount == 0 {
+                    guard candidate.schemaVersion <= primary.schemaVersion else { throw StoreReadError.unsupported }
+                    try preserveCopy(backupStoreURL, prefix: "store.partial-backup")
+                    backup = nil
+                } else {
+                    backup = candidate
+                }
             } catch let error as CredentialError {
                 throw error
             } catch StoreReadError.unsupported {
@@ -365,11 +375,15 @@ final class AppStore: ObservableObject {
             }
             if var primary {
                 if !primary.missingSections.isEmpty {
-                    guard let backup, backup.schemaVersion == 2, backup.missingSections.isEmpty,
-                          backup.droppedCorruptItemCount == 0 else { throw StoreReadError.incomplete }
+                    guard let backup, primary.schemaVersion == backup.schemaVersion,
+                          primary.credentialID == backup.credentialID,
+                          backup.missingSections.isEmpty, backup.droppedCorruptItemCount == 0 else {
+                        throw StoreReadError.incomplete
+                    }
+                    primary.restoreMissingSections(from: backup)
+                    try diskWriter.hydrate(&primary)
                     let copy = try preserveCopy(storeURL, prefix: "store.partial")
                     try preserveCopy(backupStoreURL, prefix: "store.last-good")
-                    primary.restoreMissingSections(from: backup)
                     storeRecoveryMessage = "已从备份补齐缺失的配置区，原件保存在 \(copy)"
                 } else if primary.droppedCorruptItemCount > 0 {
                     let copy = try preserveCopy(storeURL, prefix: "store.partial")
@@ -635,17 +649,24 @@ final class AppStore: ObservableObject {
             libraries = views
             let resume = try? await resumeTask
             guard isStillCurrent() else { return }
-            if let resume { resumeItems = resume }
+            var failedSections: [String] = []
+            if let resume { resumeItems = resume } else { failedSections.append("继续观看") }
             let sections = Array(views.prefix(6))
             let api = client
             var results = Array(repeating: [EmbyMediaItem](), count: sections.count)
-            func collect(_ index: Int, _ items: [EmbyMediaItem]) {
+            func collect(_ index: Int, _ items: [EmbyMediaItem]?) {
+                guard let items else {
+                    let section = sections[index]
+                    failedSections.append(section.name)
+                    results[index] = latestByLibrary.first { $0.0.id == section.id }?.1 ?? []
+                    return
+                }
                 results[index] = items
                 if latestByLibrary.isEmpty && !items.isEmpty {
                     latestByLibrary = [(sections[index], items)]
                 }
             }
-            await withTaskGroup(of: (Int, [EmbyMediaItem]).self) { group in
+            await withTaskGroup(of: (Int, [EmbyMediaItem]?).self) { group in
                 for (index, library) in sections.enumerated() {
                     if index >= 3, let (i, items) = await group.next() {
                         guard isStillCurrent() else { group.cancelAll(); return }
@@ -654,7 +675,7 @@ final class AppStore: ObservableObject {
                     guard isStillCurrent() else { group.cancelAll(); return }
                     group.addTask {
                         let items = try? await api.fetchLatestItems(server: server, parentId: library.id, limit: 18)
-                        return (index, items ?? [])
+                        return (index, items)
                     }
                 }
                 for await (i, items) in group {
@@ -663,6 +684,9 @@ final class AppStore: ObservableObject {
                 }
             }
             guard isStillCurrent() else { return }
+            if !failedSections.isEmpty {
+                homeError = "\(failedSections.joined(separator: "、")) 未能刷新"
+            }
             latestByLibrary = sections.indices.compactMap { i in
                 results[i].isEmpty ? nil : (sections[i], results[i])
             }
@@ -716,7 +740,7 @@ final class AppStore: ObservableObject {
 
     private func compatibleSystemHTTPProxy(for url: URL) -> String? {
         let host = url.host ?? ""
-        guard !host.isEmpty, !SystemProxyDetector.isLocalOrPrivateHost(host) else { return nil }
+        guard !host.isEmpty, !SystemProxyDetector.bypassesProxy(url) else { return nil }
         return SystemProxyDetector.mpvCompatibleHTTPProxy(SystemProxyDetector.currentProxyURL())
     }
 
@@ -996,10 +1020,19 @@ final class AppStore: ObservableObject {
             lastWatchedAt: Date()
         )
 
+        let isNew = !history.contains { $0.id == entryId }
         history.removeAll { $0.id == entryId }
         history.insert(entry, at: 0)
-        if history.count > 120 {
-            history = Array(history.prefix(120))
+        // The rolling limit belongs to this account only. Never evict an
+        // archived account or local playback when another account is active.
+        if isNew && history.count > 120 {
+            var count = 0
+            let owner = entry.serverId
+            history.removeAll { record in
+                guard record.serverId == owner, owner != nil || record.itemType == "Local" else { return false }
+                count += 1
+                return count > 120
+            }
         }
 
         let now = Date()
@@ -1014,8 +1047,18 @@ final class AppStore: ObservableObject {
         saveToDisk(immediate: true)
     }
 
-    func clearHistory() {
-        history = []
+    func historyEntries(archived: Bool) -> [WatchHistoryEntry] {
+        let current = activeServer?.id
+        let connected = Set(servers.map(\.id))
+        return history.filter { entry in
+            if entry.itemType == "Local" { return !archived }
+            guard let owner = entry.serverId else { return archived }
+            return archived ? !connected.contains(owner) : owner == current
+        }
+    }
+
+    func clearHistory(ids: Set<String>) {
+        history.removeAll { ids.contains($0.id) }
         saveToDisk(immediate: true)
     }
 

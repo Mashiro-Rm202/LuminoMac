@@ -272,6 +272,15 @@ struct SettingsView: View {
 
                     Divider().overlay(palette.border)
 
+                    Text("联网匹配会把片名、集号或搜索词发给所选的第三方弹幕服务。仅本地模式仍可导入 XML 或 JSON。")
+                        .font(.callout).foregroundStyle(palette.secondaryText)
+                    Picker("弹幕联网", selection: $store.preferences.danmaku.onlineMatching) {
+                        Text("使用前询问").tag(nil as Bool?)
+                        Text("仅本地").tag(false as Bool?)
+                        Text("允许联网匹配").tag(true as Bool?)
+                    }
+                    .pickerStyle(.segmented)
+
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("弹幕获取模式")
@@ -309,6 +318,12 @@ struct SettingsView: View {
                             }
                             TextField("https://api.dandanplay.net 或自建服务地址", text: $store.preferences.danmaku.customApiURL)
                                 .textFieldStyle(.roundedBorder)
+                            if let host = store.preferences.danmaku.httpHost {
+                                Toggle("此 HTTP 接口会明文传输搜索词和认证信息，仍允许连接", isOn: Binding(
+                                    get: { store.preferences.danmaku.confirmedHTTPHost == host },
+                                    set: { store.preferences.danmaku.confirmedHTTPHost = $0 ? host : nil }
+                                )).toggleStyle(.checkbox).foregroundStyle(palette.warning)
+                            }
 
                             HStack(spacing: 12) {
                                 VStack(alignment: .leading, spacing: 4) {
@@ -526,7 +541,7 @@ struct SettingsView: View {
                             ? "主配置和备份将重新以明文保存凭证。"
                             : "将验证钥匙串后再更新主配置和备份。其他 Mac 不能仅靠这两个文件恢复登录。历史故障副本不会被修改。")
                     }
-                    Text("开启后需允许访问本机登录钥匙串。如需使用 1.5.1 或更早版本，请先关闭此选项。")
+                    Text("关闭时配置和备份明文保存凭证。开启后需允许访问本机登录钥匙串。如需使用 1.5.1 或更早版本，请先关闭此选项。")
                         .font(.caption).foregroundStyle(palette.secondaryText)
                 }
 

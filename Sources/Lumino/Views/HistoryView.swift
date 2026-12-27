@@ -5,26 +5,34 @@ struct HistoryView: View {
     @Environment(\.luminoPalette) private var palette
 
     @State private var confirmClear = false
+    @State private var pendingRemoval: Set<String> = []
+    @State private var showArchive = false
 
     var body: some View {
+        let entries = store.historyEntries(archived: showArchive)
         VStack(spacing: 0) {
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("观看历史")
                         .font(.system(size: 24, weight: .bold))
                         .foregroundStyle(palette.foreground)
-                    Text("包含 Emby 续播与本地视频断点记录")
+                    Text(showArchive ? "已移除或更换账号的记录，保留原进度，无法直接播放" : "当前账号和本地视频，切换服务器可查看其他账号")
                         .font(.system(size: 12.5))
                         .foregroundStyle(palette.secondaryText)
                 }
                 Spacer()
-                if !store.history.isEmpty {
+                if showArchive || !store.historyEntries(archived: true).isEmpty {
+                    Button(showArchive ? "返回历史" : "查看已归档") { showArchive.toggle() }
+                        .buttonStyle(LuminoGlassButtonStyle(compact: true))
+                }
+                if !entries.isEmpty {
                     Button {
+                        pendingRemoval = Set(entries.map(\.id))
                         confirmClear = true
                     } label: {
                         HStack(spacing: 5) {
                             Image(systemName: "trash")
-                            Text("清空记录")
+                            Text("清空当前列表")
                         }
                         .foregroundStyle(palette.danger)
                     }
@@ -37,7 +45,7 @@ struct HistoryView: View {
 
             Divider().overlay(palette.border)
 
-            if store.history.isEmpty {
+            if entries.isEmpty {
                 VStack(spacing: 12) {
                     Image(systemName: "clock.arrow.circlepath")
                         .font(.system(size: 38))
@@ -53,7 +61,7 @@ struct HistoryView: View {
             } else {
                 ScrollView {
                     LazyVStack(spacing: 12) {
-                        ForEach(store.history) { entry in
+                        ForEach(entries) { entry in
                             historyRow(entry)
                         }
                     }
@@ -61,14 +69,19 @@ struct HistoryView: View {
                 }
             }
         }
-        .alert("清空全部观看记录？", isPresented: $confirmClear) {
+        .onChange(of: store.serverRevision) { _, _ in
+            showArchive = false
+            confirmClear = false
+            pendingRemoval = []
+        }
+        .alert("清空当前列表？", isPresented: $confirmClear) {
             Button("取消", role: .cancel) {}
             Button("清空记录", role: .destructive) {
-                store.clearHistory()
-                store.showToast("已清空本地观看记录")
+                store.clearHistory(ids: pendingRemoval)
+                store.showToast("已清空当前列表")
             }
         } message: {
-            Text("将删除这台 Mac 上的 \(store.history.count) 条记录，包含所有账号和本地视频的进度。云端记录不受影响。")
+            Text(showArchive ? "将删除 \(pendingRemoval.count) 条归档记录。当前账号与本地进度不受影响。" : "将删除当前账号和本地视频的 \(pendingRemoval.count) 条记录。其他账号、归档和云端记录不受影响。")
         }
     }
 
@@ -151,15 +164,19 @@ struct HistoryView: View {
             Spacer()
 
             HStack(spacing: 8) {
-                Button {
-                    resume(entry)
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: entry.isCompleted ? "arrow.counterclockwise" : "play.fill")
-                        Text(entry.isCompleted ? "重新播放" : "继续播放")
+                if showArchive {
+                    Text("原账号已断开").font(.caption).foregroundStyle(palette.secondaryText)
+                } else {
+                    Button {
+                        resume(entry)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: entry.isCompleted ? "arrow.counterclockwise" : "play.fill")
+                            Text(entry.isCompleted ? "重新播放" : "继续播放")
+                        }
                     }
+                    .buttonStyle(LuminoPrimaryButtonStyle(compact: true))
                 }
-                .buttonStyle(LuminoPrimaryButtonStyle(compact: true))
 
                 Button {
                     store.removeHistory(entry.id)

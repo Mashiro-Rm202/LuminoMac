@@ -80,6 +80,7 @@ enum DanmakuRegression {
         defer { session.invalidateAndCancel() }
         let service = DanmakuService(session: session)
         var settings = DanmakuSettings()
+        settings.onlineMatching = true
         func candidate(_ id: String, title: String = "Test") -> DanmakuCandidate {
             DanmakuCandidate(id: id, platform: "qq", platformLabel: "腾讯", title: title, subtitle: "",
                              episodeTitle: nil, episodeNumber: 3, targetId: id, extraId: nil)

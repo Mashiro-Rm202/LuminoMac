@@ -112,6 +112,18 @@ enum DanmakuFontWeight: String, Codable, CaseIterable, Identifiable {
 
 struct DanmakuSettings: Codable, Equatable {
     var enabled: Bool = true
+    // Missing on older installations. Do not send a title until the user chooses.
+    var onlineMatching: Bool?
+    var confirmedHTTPHost: String?
+    var httpHost: String? {
+        let address = customApiURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: address), SystemProxyDetector.needsHTTPWarning(url),
+              let host = url.host else { return nil }
+        return host.lowercased() + ":" + String(url.port ?? 80)
+    }
+    var permitsEndpoint: Bool {
+        httpHost == nil || httpHost == confirmedHTTPHost
+    }
     var sourceMode: DanmakuSourceMode = .builtin
     var enableBilibili: Bool = true
     var enableTencent: Bool = true
@@ -142,6 +154,8 @@ struct DanmakuSettings: Codable, Equatable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         enabled = c.decodeLossy(Bool.self, forKey: .enabled, default: true)
+        onlineMatching = c.decodeLossy(Bool?.self, forKey: .onlineMatching, default: nil)
+        confirmedHTTPHost = c.decodeLossy(String?.self, forKey: .confirmedHTTPHost, default: nil)
         sourceMode = c.decodeLossy(DanmakuSourceMode.self, forKey: .sourceMode, default: .builtin)
         enableBilibili = c.decodeLossy(Bool.self, forKey: .enableBilibili, default: true)
         enableTencent = c.decodeLossy(Bool.self, forKey: .enableTencent, default: true)

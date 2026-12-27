@@ -238,6 +238,12 @@ struct EmbyServerFormSheet: View {
 
     @State private var name: String = ""
     @State private var baseURL: String = ""
+    @State private var acceptsPlainHTTP = false
+    private var hasPlainHTTP: Bool {
+        ([baseURL] + backupURLsText.components(separatedBy: .newlines)).contains {
+            SystemProxyDetector.needsHTTPWarning(URL(string: EmbyServer.normalizeURL($0)))
+        }
+    }
     @State private var backupURLsText: String = ""
     @State private var username: String = ""
     @State private var password: String = ""
@@ -284,6 +290,10 @@ struct EmbyServerFormSheet: View {
                         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.border, lineWidth: 1))
                 }
 
+                if hasPlainHTTP {
+                    Toggle("主地址或备用地址使用 HTTP，密码或令牌可能被读取。仍允许连接", isOn: $acceptsPlainHTTP)
+                        .toggleStyle(.checkbox).foregroundStyle(palette.warning)
+                }
                 Toggle("允许自签名 HTTPS 证书（仅限可信内网）", isOn: $allowInsecureTLS)
                     .font(.system(size: 13))
                     .toggleStyle(.checkbox)
@@ -320,7 +330,8 @@ struct EmbyServerFormSheet: View {
                     }
                 }
                 .buttonStyle(LuminoPrimaryButtonStyle(compact: true))
-                .disabled(isTesting || baseURL.trimmingCharacters(in: .whitespaces).isEmpty || username.trimmingCharacters(in: .whitespaces).isEmpty)
+                .onChange(of: [baseURL, backupURLsText]) { _, _ in acceptsPlainHTTP = false }
+                .disabled(isTesting || (hasPlainHTTP && !acceptsPlainHTTP) || baseURL.trimmingCharacters(in: .whitespaces).isEmpty || username.trimmingCharacters(in: .whitespaces).isEmpty)
             }
         }
         .padding(24)
@@ -349,6 +360,7 @@ struct EmbyServerFormSheet: View {
     }
 
     private func submit() async {
+        guard !hasPlainHTTP || acceptsPlainHTTP else { return }
         errorMessage = nil
         let backups = backupURLsText
             .components(separatedBy: .newlines)

@@ -504,11 +504,17 @@ final class EmbyClient {
     }
 
     func fetchBoxSetItems(server: EmbyServer, boxSetId: String, limit: Int = 100) async throws -> [EmbyMediaItem] {
+        try await fetchBoxSetPage(server: server, boxSetId: boxSetId, start: 0, limit: limit).items
+    }
+
+    func fetchBoxSetPage(server: EmbyServer, boxSetId: String, start: Int, limit: Int = 100) async throws -> MediaPage {
         let json = try await requestJSON(
             base: server.activeURL,
             path: "/Users/\(Self.pathSegment(server.userId))/Items",
             query: [
                 URLQueryItem(name: "ParentId", value: boxSetId),
+                URLQueryItem(name: "StartIndex", value: "\(start)"),
+                URLQueryItem(name: "EnableTotalRecordCount", value: "true"),
                 URLQueryItem(name: "SortBy", value: "PremiereDate,ProductionYear,SortName"),
                 URLQueryItem(name: "SortOrder", value: "Ascending"),
                 URLQueryItem(name: "Limit", value: "\(limit)"),
@@ -517,7 +523,7 @@ final class EmbyClient {
             token: server.accessToken,
             allowInsecureTLS: server.allowInsecureTLS
         )
-        return parseItemsArray(from: json, serverId: server.id)
+        return try mediaPage(json, serverId: server.id, start: start, limit: limit)
     }
 
     func fetchFavorites(server: EmbyServer, start: Int = 0, limit: Int = 80) async throws -> MediaPage {

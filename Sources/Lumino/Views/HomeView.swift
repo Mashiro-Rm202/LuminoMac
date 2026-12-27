@@ -13,9 +13,16 @@ struct HomeView: View {
                 if let server = store.activeServer {
                     if store.isLoadingHome && store.latestByLibrary.isEmpty && store.resumeItems.isEmpty {
                         loadingPlaceholder
-                    } else if let err = store.homeError, store.latestByLibrary.isEmpty {
+                    } else if let err = store.homeError, store.latestByLibrary.isEmpty && store.resumeItems.isEmpty {
                         errorCard(err)
                     } else {
+                        if let failure = store.homeError {
+                            HStack {
+                                Label(failure, systemImage: "wifi.exclamationmark").foregroundStyle(palette.warning)
+                                Spacer()
+                                Button("重试") { Task { await store.refreshHome() } }.disabled(store.isLoadingHome)
+                            }
+                        }
                         // Hero Spotlight Carousel
                         if !store.heroItems.isEmpty {
                             heroCarousel(items: store.heroItems, server: server)
@@ -440,7 +447,7 @@ struct HomeView: View {
             Image(systemName: "wifi.exclamationmark")
                 .font(.system(size: 34))
                 .foregroundStyle(palette.warning)
-            Text("连接 Emby 服务器失败")
+            Text("首页未能加载")
                 .font(.system(size: 16, weight: .bold))
                 .foregroundStyle(palette.foreground)
             Text(message)
