@@ -32,20 +32,22 @@ enum Anime4KManager {
         return nil
     }
 
-    static func shaderChain(mode: Anime4KMode, videoHeight: Int) -> [String] {
+    static func shaderChain(mode: Anime4KMode, videoWidth: Int = 0, videoHeight: Int) -> [String] {
         guard mode != .off, let dir = locateShaderDirectory() else {
             return []
         }
 
+        // Scope films often have their black bars cropped (3840×1600).
+        let near4K = videoWidth >= 3200 || videoHeight >= 1800
         let files: [String]
         switch mode {
         case .off:
             files = []
         case .realVideo:
             // Native 4K live-action already has full detail; apply CAS sharpening only for < 4K sources
-            files = videoHeight >= 1800 ? [] : ["Lumino_RealVideo_CAS.glsl"]
+            files = near4K ? [] : ["Lumino_RealVideo_CAS.glsl"]
         case .performance:
-            if videoHeight >= 1800 {
+            if near4K {
                 // Near 4K source: only run highlight clamp to avoid frame drops
                 files = ["Anime4K_Clamp_Highlights.glsl"]
             } else {
@@ -56,7 +58,7 @@ enum Anime4KManager {
                 ]
             }
         case .quality:
-            if videoHeight >= 1800 {
+            if near4K {
                 files = ["Anime4K_Clamp_Highlights.glsl"]
             } else {
                 files = [

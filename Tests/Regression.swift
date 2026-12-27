@@ -17,7 +17,7 @@ private final class MockHTTP: URLProtocol {
             body = ""
         case "/Users/u/Items/e1":
             body = #"{"Id":"e1","Name":"one","Type":"Episode","SeriesId":"series","ParentIndexNumber":1}"#
-        case "/Shows/paged/Episodes":
+        case "/Shows/paged/Episodes", "/Users/paged-user/Items":
             let offset = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "StartIndex" }?.value
             if offset == "0" {
                 body = #"{"Items":[{"Id":"one","Name":"One","Type":"Episode"},{"Id":"two","Name":"Two","Type":"Episode"}],"TotalRecordCount":3}"#
@@ -46,7 +46,7 @@ private final class MockHTTP: URLProtocol {
             body = #"{"Id":"\#(url.lastPathComponent)","Name":"A","Type":"Movie","MediaSources":[{"Id":"m"}]}"#
         case "/Items/empty/PlaybackInfo": body = #"{"MediaSources":[]}"#
         case "/Items/blocked/PlaybackInfo": body = #"{"MediaSources":[{"Id":"m","SupportsDirectPlay":false,"SupportsDirectStream":false}]}"#
-        case "/Items/zeroerr/PlaybackInfo": body = #"{"ErrorCode":0,"MediaSources":[{"Id":"m","SupportsDirectPlay":false,"SupportsDirectStream":false,"SupportsTranscoding":true,"TranscodingUrl":"/videos/zeroerr/master.m3u8"}]}"#
+        case "/Items/zeroerr/PlaybackInfo": body = #"{"ErrorCode":0,"PlaySessionId":"transcode-session","MediaSources":[{"Id":"m","SupportsDirectPlay":false,"SupportsDirectStream":false,"SupportsTranscoding":true,"TranscodingUrl":"/videos/zeroerr/master.m3u8"}]}"#
         case "/Items/sameorigin/PlaybackInfo":
             body = #"{"MediaSources":[{"Id":"m","DirectStreamUrl":"/videos/138358/stream.mkv?MediaSourceId=m&Static=true&PlaySessionId=ps1"}]}"#
         case "/Items/a/PlaybackInfo":
@@ -72,8 +72,63 @@ private final class MockHTTP: URLProtocol {
     }
 }
 
+private final class MemoryCredentials: CredentialStorage, @unchecked Sendable {
+    // The test only mutates this fixture between synchronous store operations.
+    var values: [UUID: Data] = [:]
+    var denyRead = false
+    func add(_ data: Data, id: UUID) throws { values[id] = data }
+    func remove(_ id: UUID) { values.removeValue(forKey: id) }
+    func read(_ id: UUID) throws -> Data {
+        guard !denyRead, let data = values[id] else { throw CredentialError.unavailable }
+        return data
+    }
+}
+
 @main
 struct Regression {
+    @MainActor static func checkPrivateStore(_ directory: URL, server: EmbyServer, api: EmbyClient) throws {
+        let memory = MemoryCredentials()
+        func open() -> AppStore { AppStore(storageDirectory: directory, client: api, credentials: memory) }
+        let primary = directory.appendingPathComponent("store.json")
+        let backup = directory.appendingPathComponent("store.backup.json")
+        let original = open()
+        original.servers = [server]
+        original.preferences.danmaku.appSecret = "fixture-secret"
+        try original.flushSavesSync()
+        let originalBytes = try Data(contentsOf: primary)
+        memory.denyRead = true
+        original.setCredentialProtection(true)
+        let unchanged = try Data(contentsOf: primary)
+        precondition(original.isStoreWriteBlocked && originalBytes == unchanged && memory.values.isEmpty)
+        memory.denyRead = false
+        let store = open()
+        store.setCredentialProtection(true)
+        try store.flushSavesSync()
+        let bytes = try Data(contentsOf: primary)
+        let mirror = try Data(contentsOf: backup)
+        let text = String(decoding: bytes, as: UTF8.self)
+        precondition(store.protectsCredentials && bytes == mirror && memory.values.count == 1)
+        precondition(!text.contains(server.accessToken) && !text.contains("fixture-secret"))
+        memory.denyRead = true
+        let denied = open()
+        try denied.flushSavesSync()
+        let afterDenial = try Data(contentsOf: primary)
+        precondition(denied.isStoreWriteBlocked && bytes == afterDenial)
+        memory.denyRead = false
+        let modified = text.replacingOccurrences(of: "media.test", with: "other.test")
+        try Data(modified.utf8).write(to: primary)
+        precondition(open().isStoreWriteBlocked)
+        try bytes.write(to: primary)
+        let restored = open()
+        precondition(restored.protectsCredentials && restored.servers.first?.accessToken == server.accessToken)
+        precondition(restored.preferences.danmaku.appSecret == "fixture-secret")
+        restored.setCredentialProtection(false)
+        let legacy = open()
+        precondition(!legacy.protectsCredentials && legacy.servers.first?.accessToken == server.accessToken)
+        precondition(memory.values.isEmpty && legacy.preferences.danmaku.appSecret == "fixture-secret")
+        print("PASS credential opt-in, redacted mirror, denied access, changed origin, legacy restore")
+    }
+
     @MainActor static func main() async throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -155,6 +210,19 @@ struct Regression {
         print("PASS storage, rollback, permissions, ordered writes, error propagation")
 
         let a = EmbyServer(name: "a", baseURL: "https://media.test", username: "demo", accessToken: "fake", userId: "u", allowInsecureTLS: true)
+        try checkPrivateStore(root.appendingPathComponent("credentials"), server: a, api: api)
+        do {
+            let paged = AppStore(storageDirectory: root.appendingPathComponent("favorites"), client: api)
+            var server = a
+            server.userId = "paged-user"
+            paged.servers = [server]
+            paged.activeServerId = server.id
+            await paged.refreshFavorites()
+            precondition(paged.hasMoreFavorites && paged.favoriteItems.count == 2)
+            await paged.refreshFavorites(more: true)
+            precondition(!paged.hasMoreFavorites && paged.favoriteItems.map(\.id) == ["one", "two", "three"])
+            print("PASS short favorites pages with server count")
+        }
         let item = try await api.fetchItemDetail(server: a, itemId: "a")
         let info = try await api.resolvePlayback(server: a, item: item)
         precondition(info.headers.isEmpty && !info.allowInsecureTLS && info.externalSubtitles.count == 2)
@@ -178,7 +246,7 @@ struct Regression {
         precondition(EmbyServer.normalizeURL("https://emby.test:8920/") == "https://emby.test:8920")
         let port443Server = EmbyServer(name: "media-demo", baseURL: "https://media.test:443", username: "demo", accessToken: "fake", userId: "u")
         var prefs = try JSONDecoder().decode(AppPreferences.self, from: Data(#"{"defaultSpeed":1.25}"#.utf8))
-        precondition(!prefs.prefetchNextEpisode && !prefs.speedShortcuts && prefs.previousSpeed == 1.25)
+        precondition(prefs.rememberSpeed && !prefs.prefetchNextEpisode && !prefs.speedShortcuts && prefs.previousSpeed == 1.25)
         prefs.selectSpeed(prefs.defaultSpeed + 0.1)
         prefs.selectSpeed(1)
         prefs.speedShortcuts = true
@@ -197,12 +265,33 @@ struct Regression {
         let sameOriginInfo = try await api.resolvePlayback(server: port443Server, item: sameOriginItem)
         precondition(sameOriginInfo.streamURL.port == nil)
         precondition(sameOriginInfo.streamURL.absoluteString.contains("api_key=fake"))
-        precondition(sameOriginInfo.headers.isEmpty)
+        precondition(sameOriginInfo.headers.isEmpty && sameOriginInfo.playbackSession.id == "ps1")
 
         // ErrorCode: 0 + TranscodingUrl fallback
         let zeroErrItem = try await api.fetchItemDetail(server: a, itemId: "zeroerr")
         let transcodeInfo = try await api.resolvePlayback(server: a, item: zeroErrItem)
         precondition(transcodeInfo.streamURL.path == "/videos/zeroerr/master.m3u8")
+        let started = transcodeInfo.playbackSession.report(itemId: "a", sourceId: "m", position: 1.25, paused: false)
+        let stopped = transcodeInfo.playbackSession.report(itemId: "a", sourceId: "m", position: .nan, paused: nil)
+        precondition(started["PlayMethod"] as? String == "Transcode" && started["PositionTicks"] as? Int64 == 12_500_000)
+        precondition(stopped["PlaySessionId"] as? String == "transcode-session" && stopped["PositionTicks"] as? Int64 == 0)
+        precondition(EmbyPlaybackSession.ticks(.greatestFiniteMagnitude) == .max)
+        precondition(EmbyClient.pathSegment("a/b?#") == "a%2Fb%3F%23")
+        do {
+            let nas = URL(string: "http://192.168.1.25:8096/image?api_key=fixture")!
+            let policy = OriginPolicy(nas, allowSelfSigned: false, allowsPublicRedirect: true)
+            func redirect(_ target: String) -> URLRequest? {
+                var request = URLRequest(url: URL(string: target)!)
+                request.setValue("fixture", forHTTPHeaderField: "X-Emby-Token")
+                return policy.redirected(request, from: nas)
+            }
+            let otherPort = redirect("http://192.168.1.25:8097/poster")
+            precondition(otherPort != nil && otherPort?.value(forHTTPHeaderField: "X-Emby-Token") == nil)
+            precondition(redirect("http://192.168.1.25:8097/poster?token=fixture") == nil)
+            precondition(redirect("http://192.168.1.26:8097/poster") == nil)
+            precondition(!SystemProxyDetector.isLANHost("10.untrusted.test"))
+            print("PASS session reporting, ticks, path and LAN redirect isolation")
+        }
         precondition(!EmbyClient.hasPlaybackInfoError(nil) && !EmbyClient.hasPlaybackInfoError(NSNull()))
         precondition(!EmbyClient.hasPlaybackInfoError(0) && !EmbyClient.hasPlaybackInfoError("0") && !EmbyClient.hasPlaybackInfoError("None"))
         precondition(EmbyClient.hasPlaybackInfoError("NotAllowed") && EmbyClient.hasPlaybackInfoError(403) && EmbyClient.hasPlaybackInfoError(true))
@@ -234,9 +323,30 @@ struct Regression {
         print("PASS ordered playback report drain")
         let work = Task { await launch.playEmbyItem(item, server: a) }
         try await Task.sleep(nanoseconds: 15_000_000)
-        launch.playLocalFile(root.appendingPathComponent("local.mp4"))
+        let local = root.appendingPathComponent("local.mp4")
+        try Data().write(to: local)
+        let second = root.appendingPathComponent("next.mp4")
+        try Data().write(to: second)
+        let delegate = LuminoAppDelegate()
+        delegate.enqueueFiles([local, second, second])
+        delegate.store = launch
+        precondition(launch.activePlayback?.localPlaylist == [local, second])
+        precondition(launch.localRequest([local, second], at: 1)?.streamURL == second)
         await work.value
         precondition(launch.activePlayback?.isLocal == true && !launch.isPreparingPlayback)
+        do {
+            var editor = a
+            editor.backupURLs = ["https://one.test", "https://two.test"]
+            editor.activeURLIndex = 2
+            func edit(_ base: String, _ backups: [String]) -> EmbyServer? {
+                editor.editingWithoutPassword(base: base, login: a.username, name: "edited",
+                                              backups: backups, allowSelfSigned: true)
+            }
+            let kept = edit(a.baseURL + "/", ["https://two.test"])
+            precondition(kept?.activeURLIndex == 1 && kept?.accessToken == a.accessToken)
+            precondition(edit(a.baseURL, [])?.activeURLIndex == 0 && edit("https://other.test", []) == nil)
+            print("PASS cold launch queue, playlist and safe server editing")
+        }
         var otherUser = a
         otherUser.userId = "other"
         precondition(!a.hasSameHistoryOwner(as: otherUser))
@@ -406,6 +516,11 @@ struct Regression {
           }
         }
         """#
+        for fixture in [#"{"url":"file:///tmp/video"}"#, #"{"url":"edl://stream"}"#,
+                        #"{"requested_formats":[{"url":"https://media.test/v","vcodec":"h264"},{"url":"file:///tmp/audio","vcodec":"none","acodec":"aac"}]}"#] {
+            let parsed = try? StreamResolver.parseYtDlpJSON(data: Data(fixture.utf8), sourceURL: ytURL, mpvProxy: nil)
+            precondition(parsed == nil)
+        }
         let parsedDash = try StreamResolver.parseYtDlpJSON(
             data: Data(dashJSON.utf8),
             sourceURL: ytURL,
@@ -513,6 +628,8 @@ struct Regression {
 
         precondition(Anime4KManager.shaderChain(mode: .realVideo, videoHeight: 1080).count == 1)
         precondition(Anime4KManager.shaderChain(mode: .realVideo, videoHeight: 2160).isEmpty)
+        precondition(Anime4KManager.shaderChain(mode: .realVideo, videoWidth: 3840, videoHeight: 1600).isEmpty)
+        precondition(Anime4KManager.shaderChain(mode: .quality, videoWidth: 3840, videoHeight: 1600).count == 1)
 
         // EpisodeNavigator chunking, reverse ordering & jump/search tests (e.g. 1282-episode Conan)
         func makeEp(_ num: Int, title: String? = nil) -> EmbyMediaItem {
@@ -556,10 +673,38 @@ struct Regression {
         let dm = DanmakuService(session: session)
         var settings = DanmakuSettings()
         settings.sourceMode = .dandanplay
+        precondition(settings.needsOfficialCredentials)
+        settings.customApiURL = "https://media.test"
         let result = await dm.searchCandidates(keyword: "A", episodeNumber: 12, settings: settings)
         precondition(result.candidates.count == 2 && result.candidates.allSatisfy { !$0.isAutoLoadEligible(forTargetEpisode: 12) })
         let ep = DanmakuService.extractSeasonAndEpisode(from: "Anime_S02E08_1080p")
         precondition(ep.season == 2 && ep.episode == 8)
+        for (name, episode, title) in [
+            ("[Group] Show - 08 (1080p) [E482].mkv", 8, "Show"),
+            ("[字幕组][某部番剧][08][1080p][JPSC].mkv", 8, "某部番剧"),
+            ("[Group] Title [07][HEVC-10bit 1080p].mkv", 7, "Title"),
+            ("[Group] Name - 12v2 [1080P][Baha].mp4", 12, "Name"),
+            ("Title EP21.mp4", 21, "Title"),
+            ("Show_S02E03_720p.mkv", 3, "Show"),
+            ("第04集 中文剧.mkv", 4, "中文剧"),
+            ("动画 第 5 话.mkv", 5, "动画"),
+            ("[Group] Title - 05 [WebRip 1080p].mkv", 5, "Title"),
+            ("[字幕组] 番剧 - 12 [1080P][Baha].mp4", 12, "番剧"),
+            ("Title E8.mp4", 8, "Title"),
+            ("[Group] Another - 102 [E012].mkv", 102, "Another")
+        ] {
+            precondition(DanmakuService.extractSeasonAndEpisode(from: name).episode == episode, name)
+            precondition(DanmakuService.cleanTitleForSearch(name) == title, name)
+        }
+        precondition(DanmakuService.extractSeasonAndEpisode(from: "Movie (2024) [E012].mkv").episode == nil)
+        precondition(DanmakuService.extractSeasonAndEpisode(from: "Film (2025) [2160p].mp4").episode == nil)
+        let packed = Data([171, 168, 24, 217, 0, 0])
+        precondition(dm.streamInflate(packed, limit: 256) == Data(repeating: 120, count: 256))
+        precondition(dm.streamInflate(packed, limit: 255) == nil)
+        let slow = DanmakuComment(id: "test", time: 0, mode: .scroll, colorHex: 0,
+                                  text: String(repeating: "a", count: 32) + "!", source: "test")
+        precondition(DanmakuOverlayView.runFilterStage(comments: [slow], keywords: [], regexPatterns: ["^(a+)+$", "!$"]).isEmpty)
+        print("PASS release titles, bounded deflate and regex fallback")
         for vid in ["error","partial"] {
             let target = DanmakuCandidate(id: vid, platform: "qq", platformLabel: "", title: "", subtitle: "", episodeTitle: nil, episodeNumber: nil, targetId: vid, extraId: nil)
             do {

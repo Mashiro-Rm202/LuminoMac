@@ -965,12 +965,13 @@ struct DanmakuOverlayView: View {
         regexPatterns: [String]
     ) -> [FilteredDanmaku] {
         let cleanKeywords = keywords.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-        let regexes = regexPatterns.compactMap { pattern -> NSRegularExpression? in
+        let regexes = regexPatterns.prefix(64).compactMap { pattern -> NSRegularExpression? in
             let p = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !p.isEmpty else { return nil }
+            guard !p.isEmpty, p.utf8.count <= 512 else { return nil }
             return try? NSRegularExpression(pattern: p, options: [.caseInsensitive])
         }
 
+        var skippedPatterns = Set<Int>()
         var out: [FilteredDanmaku] = []
         out.reserveCapacity(comments.count)
 
@@ -984,11 +985,21 @@ struct DanmakuOverlayView: View {
             if blocked { continue }
             if !regexes.isEmpty {
                 let range = NSRange(c.text.startIndex..<c.text.endIndex, in: c.text)
-                for re in regexes {
-                    if re.firstMatch(in: c.text, range: range) != nil {
-                        blocked = true
-                        break
+                for (idx, re) in regexes.enumerated() where !skippedPatterns.contains(idx) {
+                    let start = DispatchTime.now().uptimeNanoseconds
+                    var matched = false
+                    var expired = false
+                    re.enumerateMatches(in: c.text, options: .reportProgress, range: range) { result, _, stop in
+                        if result != nil {
+                            matched = true
+                            stop.pointee = true
+                        } else if Task.isCancelled || DispatchTime.now().uptimeNanoseconds - start > 5_000_000 {
+                            expired = true
+                            stop.pointee = true
+                        }
                     }
+                    if expired { skippedPatterns.insert(idx) }
+                    if matched { blocked = true; break }
                 }
             }
             if blocked { continue }

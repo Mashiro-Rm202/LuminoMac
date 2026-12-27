@@ -29,8 +29,12 @@ final class DanmakuService {
 
     // MARK: - Title cleaning & Season/Episode Extraction (P1-12)
 
+    // A release tag is meaningful only at the end of the title, before technical tags.
+    private static let releaseEpisode = #"(?i)(?:\s+-\s*(\d{1,3})(?:v\d+)?|\[(\d{1,3})(?:v\d+)?\])(?=\s*(?:\[|\(|【|$))"#
+
     static func extractSeasonAndEpisode(from raw: String) -> (season: Int?, episode: Int?) {
         let raw = raw.replacingOccurrences(of: "_", with: " ")
+            .replacingOccurrences(of: #"(?i)\.(mkv|mp4|avi|mov|flv|ts|m2ts|webm|rmvb)$"#, with: "", options: .regularExpression)
         let ns = raw as NSString
         let fullRange = NSRange(location: 0, length: ns.length)
 
@@ -53,11 +57,13 @@ final class DanmakuService {
             }
         }
 
-        if let eRe = try? NSRegularExpression(pattern: #"(?i)(?:第\s*(\d{1,4})\s*[集话話回]|\bEP?(\d{1,4})\b)"#),
-           let em = eRe.firstMatch(in: raw, range: fullRange) {
-            for idx in 1...2 where em.range(at: idx).location != NSNotFound {
+        for pattern in [#"(?i)(?:第\s*(\d{1,4})\s*[集话話回]|\bEP(\d{1,4})\b)"#,
+                        releaseEpisode, #"(?i)(?<!\[)\bE(\d{1,4})\b"#] {
+            guard let eRe = try? NSRegularExpression(pattern: pattern),
+                  let em = eRe.firstMatch(in: raw, range: fullRange) else { continue }
+            for idx in 1..<em.numberOfRanges where em.range(at: idx).location != NSNotFound {
                 episode = Int(ns.substring(with: em.range(at: idx)))
-                break
+                return (season, episode)
             }
         }
 
@@ -80,6 +86,13 @@ final class DanmakuService {
         var s = raw.replacingOccurrences(of: "_", with: " ")
         // Strip file extension
         s = s.replacingOccurrences(of: #"\.(mkv|mp4|avi|mov|flv|ts|m2ts|webm|rmvb)$"#, with: "", options: [.regularExpression, .caseInsensitive])
+        // Preserve the title in [group][title][episode][metadata] releases.
+        if let re = try? NSRegularExpression(pattern: #"^\s*\[[^\]]+\]\s*\[([^\]]+)\]\s*\[\d{1,3}(?:[vV]\d+)?\]"#),
+           let match = re.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)),
+           let range = Range(match.range(at: 1), in: s) {
+            s = String(s[range])
+        }
+        s = s.replacingOccurrences(of: releaseEpisode, with: " ", options: .regularExpression)
         // Remove [SubGroup] / 【...】 tags
         s = s.replacingOccurrences(of: #"\[[^\]]*\]|【[^】]*】"#, with: " ", options: .regularExpression)
         // Remove S01E02 / EP02 / 第02集 etc.
@@ -87,6 +100,7 @@ final class DanmakuService {
         s = s.replacingOccurrences(of: #"第\s*\d{1,3}\s*[集话話回]"#, with: " ", options: .regularExpression)
         // Remove resolution / codec tokens
         s = s.replacingOccurrences(of: #"(?i)\b(2160p|1080p|720p|4k|uhd|hdr10\+?|hdr|dv|dolby|web-?dl|webrip|bluray|bdrip|remux|x264|x265|hevc|h\.?264|h\.?265|av1|aac|flac|dts|10bit|8bit)\b"#, with: " ", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"\(\s*\)|(?i)\bEP?\d{1,4}\b"#, with: " ", options: .regularExpression)
         // Remove trailing year (2024)
         s = s.replacingOccurrences(of: #"\(\s*(19|20)\d{2}\s*\)"#, with: " ", options: .regularExpression)
         // Replace dots and underscores with spaces
@@ -242,7 +256,10 @@ final class DanmakuService {
     }
 
     func loadLocalResult(url: URL) throws -> CommentResult {
-        let data = try Data(contentsOf: url)
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        let data = try handle.read(upToCount: Self.payloadLimit + 1) ?? Data()
+        guard data.count <= Self.payloadLimit else { throw URLError(.dataLengthExceedsMaximum) }
         if url.pathExtension.lowercased() == "json" {
             return CommentResult(comments: try parseDandanplayCommentsJSON(data: data, source: "local"))
         }
@@ -258,7 +275,7 @@ final class DanmakuService {
             guard let url = URL(string: "https://api.bilibili.com/x/web-interface/view?bvid=\(bvid)") else {
                 throw URLError(.badURL)
             }
-            let (data, _) = try await session.data(from: url)
+            let (data, _) = try await fetch(URLRequest(url: url))
             if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let d = json["data"] as? [String: Any] {
                 var title = (d["title"] as? String) ?? bvid
@@ -289,7 +306,7 @@ final class DanmakuService {
             guard let url = URL(string: "https://api.bilibili.com/pgc/view/web/season?ep_id=\(epStr)") else {
                 throw URLError(.badURL)
             }
-            let (data, _) = try await session.data(from: url)
+            let (data, _) = try await fetch(URLRequest(url: url))
             if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let result = json["result"] as? [String: Any],
                let episodes = result["episodes"] as? [[String: Any]] {
@@ -317,7 +334,7 @@ final class DanmakuService {
         guard let url = URL(string: "https://api.bilibili.com/x/web-interface/nav") else { return nil }
         var req = URLRequest(url: url)
         req.setValue("https://www.bilibili.com/", forHTTPHeaderField: "Referer")
-        guard let (data, _) = try? await session.data(for: req),
+        guard let (data, _) = try? await fetch(req),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let d = json["data"] as? [String: Any],
               let wbi = d["wbi_img"] as? [String: Any],
@@ -375,7 +392,7 @@ final class DanmakuService {
             let data: Data
             let resp: URLResponse
             do {
-                (data, resp) = try await session.data(for: req)
+                (data, resp) = try await fetch(req)
             } catch {
                 warning = warning ?? "B站搜索网络异常"
                 continue
@@ -458,7 +475,7 @@ final class DanmakuService {
                     var req = URLRequest(url: url)
                     req.setValue("https://www.bilibili.com/", forHTTPHeaderField: "Referer")
                     req.setValue("buvid3=LUMINO-\(UUID().uuidString.prefix(8))", forHTTPHeaderField: "Cookie")
-                    if let (data, resp) = try? await session.data(for: req),
+                    if let (data, resp) = try? await fetch(req),
                        (resp as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? true,
                        let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                        let d = json["data"] as? [String: Any],
@@ -496,7 +513,7 @@ final class DanmakuService {
         guard let url = URL(string: "https://api.bilibili.com/pgc/view/web/season?season_id=\(seasonId)") else { return nil }
         var req = URLRequest(url: url)
         req.setValue("https://www.bilibili.com/", forHTTPHeaderField: "Referer")
-        guard let (data, _) = try? await session.data(for: req),
+        guard let (data, _) = try? await fetch(req),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let result = json["result"] as? [String: Any],
               let episodes = result["episodes"] as? [[String: Any]] else {
@@ -516,7 +533,7 @@ final class DanmakuService {
 
     private func fetchBilibiliVideoCid(bvid: String) async -> (cid: Int, duration: Double?)? {
         guard let url = URL(string: "https://api.bilibili.com/x/web-interface/view?bvid=\(bvid)") else { return nil }
-        guard let (data, _) = try? await session.data(from: url),
+        guard let (data, _) = try? await fetch(URLRequest(url: url)),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let d = json["data"] as? [String: Any] else { return nil }
         guard let cid = d["cid"] as? Int else { return nil }
@@ -550,7 +567,7 @@ final class DanmakuService {
                             guard let url = URL(string: "https://api.bilibili.com/x/v2/dm/web/seg.so?type=1&oid=\(id)&segment_index=\(index)") else { return nil }
                             var request = URLRequest(url: url, timeoutInterval: 7)
                             request.setValue("https://www.bilibili.com/", forHTTPHeaderField: "Referer")
-                            guard let (data, response) = try? await self.session.data(for: request),
+                            guard let (data, response) = try? await self.fetch(request),
                                   (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
                             return try? BiliSegment.decode(data, index: index)
                         }
@@ -592,7 +609,7 @@ final class DanmakuService {
         }
         var req = URLRequest(url: url)
         req.setValue("https://www.bilibili.com/", forHTTPHeaderField: "Referer")
-        let (data, resp) = try await session.data(for: req)
+        let (data, resp) = try await fetch(req)
         if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             throw NSError(domain: "DanmakuService", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "B站弹幕接口返回 HTTP \(http.statusCode)"])
         }
@@ -624,7 +641,15 @@ final class DanmakuService {
         return nil
     }
 
-    private func streamInflate(_ source: Data) -> Data? {
+    static let payloadLimit = 32 * 1024 * 1024
+
+    private func fetch(_ req: URLRequest) async throws -> (Data, URLResponse) {
+        guard let url = req.url else { throw URLError(.badURL) }
+        let policy = OriginPolicy(url, allowSelfSigned: false, allowsPublicRedirect: true)
+        return try await LimitedTransfer(policy, limit: Self.payloadLimit).fetch(req, in: session)
+    }
+
+    func streamInflate(_ source: Data, limit: Int = DanmakuService.payloadLimit) -> Data? {
         let streamPtr = UnsafeMutablePointer<compression_stream>.allocate(capacity: 1)
         defer { streamPtr.deallocate() }
         memset(streamPtr, 0, MemoryLayout<compression_stream>.size)
@@ -649,6 +674,7 @@ final class DanmakuService {
                 let status = compression_stream_process(streamPtr, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
                 let produced = chunkSize - streamPtr.pointee.dst_size
                 if produced > 0 {
+                    guard produced <= limit - output.count else { return false }
                     output.append(dstBuffer, count: produced)
                 }
                 if status == COMPRESSION_STATUS_END {
@@ -700,7 +726,7 @@ final class DanmakuService {
         let data: Data
         let resp: URLResponse
         do {
-            (data, resp) = try await session.data(for: req)
+            (data, resp) = try await fetch(req)
         } catch {
             return ([], "腾讯视频搜索网络异常")
         }
@@ -785,7 +811,7 @@ final class DanmakuService {
         req.setValue("https://v.qq.com/", forHTTPHeaderField: "Referer")
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
 
-        guard let (data, _) = try? await session.data(for: req),
+        guard let (data, _) = try? await fetch(req),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let d = json["data"] as? [String: Any],
               let modLists = d["module_list_datas"] as? [[String: Any]] else {
@@ -820,7 +846,7 @@ final class DanmakuService {
         }
         var req = URLRequest(url: baseURL)
         req.setValue("https://v.qq.com/", forHTTPHeaderField: "Referer")
-        let (baseData, baseResp) = try await session.data(for: req)
+        let (baseData, baseResp) = try await fetch(req)
         if let http = baseResp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             throw NSError(domain: "DanmakuService", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "腾讯弹幕索引返回 HTTP \(http.statusCode)"])
         }
@@ -894,7 +920,7 @@ final class DanmakuService {
         guard let url = URL(string: "https://dm.video.qq.com/barrage/segment/\(vid)/\(name)") else { return nil }
         var req = URLRequest(url: url)
         req.setValue("https://v.qq.com/", forHTTPHeaderField: "Referer")
-        guard let (data, response) = try? await session.data(for: req),
+        guard let (data, response) = try? await fetch(req),
               let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let list = json["barrage_list"] as? [[String: Any]] else { return nil }
@@ -947,6 +973,9 @@ final class DanmakuService {
 
     private func searchDandanplay(keyword: String, episodeNumber: Int?, settings: DanmakuSettings) async -> (candidates: [DanmakuCandidate], warning: String?) {
         let base = normalizedDandanBase(settings.customApiURL)
+        if settings.needsOfficialCredentials {
+            return ([], "请在弹幕设置中填写弹弹play 官方 AppId 和 AppSecret")
+        }
         let path = "/api/v2/search/episodes"
         guard var comps = URLComponents(string: base + path) else { return ([], "弹弹play 接口地址无效") }
         var q = [URLQueryItem(name: "anime", value: keyword)]
@@ -960,7 +989,7 @@ final class DanmakuService {
         let data: Data
         let resp: URLResponse
         do {
-            (data, resp) = try await session.data(for: req)
+            (data, resp) = try await fetch(req)
         } catch {
             return ([], "弹弹play 网络请求失败：\(error.localizedDescription)")
         }
@@ -1012,7 +1041,7 @@ final class DanmakuService {
             throw URLError(.badURL)
         }
         let req = dandanRequest(url: url, pathForSignature: path, settings: settings)
-        let (data, resp) = try await session.data(for: req)
+        let (data, resp) = try await fetch(req)
         if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             throw NSError(domain: "DanmakuService", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "弹弹play 返回 HTTP \(http.statusCode)"])
         }

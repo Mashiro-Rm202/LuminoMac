@@ -36,6 +36,7 @@ struct ExternalSubtitleTrack: Equatable {
     let headers: [String: String]
     let allowSelfSigned: Bool
     let fileExtension: String?
+    let isEmby: Bool
 
     init(
         title: String,
@@ -43,6 +44,7 @@ struct ExternalSubtitleTrack: Equatable {
         url: URL,
         headers: [String: String],
         allowSelfSigned: Bool,
+        isEmby: Bool = false,
         fileExtension: String? = nil
     ) {
         self.title = title
@@ -51,6 +53,31 @@ struct ExternalSubtitleTrack: Equatable {
         self.headers = headers
         self.allowSelfSigned = allowSelfSigned
         self.fileExtension = fileExtension
+        self.isEmby = isEmby
+    }
+}
+
+struct EmbyPlaybackSession: Equatable {
+    enum Method: String { case directPlay = "DirectPlay", directStream = "DirectStream", transcode = "Transcode" }
+    let id: String?
+    let method: Method
+
+    static func ticks(_ seconds: Double) -> Int64 {
+        guard seconds.isFinite, seconds > 0 else { return 0 }
+        let scaled = seconds * 10_000_000
+        return scaled < Double(Int64.max) ? Int64(scaled) : Int64.max
+    }
+
+    func report(itemId: String, sourceId: String?, position: Double, paused: Bool?) -> [String: Any] {
+        var body: [String: Any] = ["ItemId": itemId, "PositionTicks": Self.ticks(position)]
+        if let id { body["PlaySessionId"] = id }
+        if let sourceId { body["MediaSourceId"] = sourceId }
+        if let paused {
+            body["CanSeek"] = true
+            body["IsPaused"] = paused
+            body["PlayMethod"] = method.rawValue
+        }
+        return body
     }
 }
 
@@ -62,6 +89,7 @@ struct EmbyPlaybackResolution {
     let selectedSource: EmbyMediaSource
     let isTranscoding: Bool
     let externalSubtitles: [ExternalSubtitleTrack]
+    var playbackSession = EmbyPlaybackSession(id: nil, method: .directStream)
 }
 
 enum EmbyClientError: LocalizedError {
@@ -89,10 +117,12 @@ final class EmbyClient {
 
     private let deviceId: String
     private let standardSession: URLSession
+    private let directSession: URLSession
 
     init(session: URLSession, deviceId: String) {
         self.deviceId = deviceId
         self.standardSession = session
+        self.directSession = session
     }
 
     private init() {
@@ -112,6 +142,7 @@ final class EmbyClient {
         cfg.timeoutIntervalForRequest = 20
         cfg.timeoutIntervalForResource = 45
         standardSession = URLSession(configuration: cfg)
+        directSession = EmbyTransport.directSession(standardSession)
     }
 
     static func isSameOrigin(_ a: URL, _ b: URL) -> Bool {
@@ -191,6 +222,13 @@ final class EmbyClient {
         return header
     }
 
+    static func pathSegment(_ value: String) -> String {
+        var safe = CharacterSet.alphanumerics
+        safe.insert(charactersIn: "-_~.")
+        if value == "." || value == ".." { safe.remove(charactersIn: ".") }
+        return value.addingPercentEncoding(withAllowedCharacters: safe) ?? ""
+    }
+
     private func buildURL(base: String, path: String, query: [URLQueryItem] = []) throws -> URL {
         let normalizedBase = EmbyServer.normalizeURL(base)
         let cleanPath = path.hasPrefix("/") ? path : "/\(path)"
@@ -247,7 +285,8 @@ final class EmbyClient {
             req.httpBody = try JSONSerialization.data(withJSONObject: body)
         }
 
-        let (data, resp) = try await standardSession.data(for: req, delegate: OriginPolicy(url, allowSelfSigned: allowInsecureTLS))
+        let route = EmbyTransport.shared.session(for: url, system: standardSession, direct: directSession)
+        let (data, resp) = try await route.data(for: req, delegate: OriginPolicy(url, allowSelfSigned: allowInsecureTLS))
         guard let http = resp as? HTTPURLResponse else {
             throw EmbyClientError.httpError(0, "无效的 HTTP 响应")
         }
@@ -330,7 +369,7 @@ final class EmbyClient {
     func fetchLibraries(server: EmbyServer) async throws -> [EmbyLibraryViewItem] {
         let json = try await requestJSON(
             base: server.activeURL,
-            path: "/Users/\(server.userId)/Views",
+            path: "/Users/\(Self.pathSegment(server.userId))/Views",
             token: server.accessToken,
             allowInsecureTLS: server.allowInsecureTLS
         )
@@ -353,7 +392,7 @@ final class EmbyClient {
     func fetchResumeItems(server: EmbyServer, limit: Int = 16) async throws -> [EmbyMediaItem] {
         let json = try await requestJSON(
             base: server.activeURL,
-            path: "/Users/\(server.userId)/Items/Resume",
+            path: "/Users/\(Self.pathSegment(server.userId))/Items/Resume",
             query: [
                 URLQueryItem(name: "Limit", value: "\(limit)"),
                 URLQueryItem(name: "Recursive", value: "true"),
@@ -369,7 +408,7 @@ final class EmbyClient {
     func fetchLatestItems(server: EmbyServer, parentId: String, limit: Int = 18) async throws -> [EmbyMediaItem] {
         let json = try await requestJSON(
             base: server.activeURL,
-            path: "/Users/\(server.userId)/Items/Latest",
+            path: "/Users/\(Self.pathSegment(server.userId))/Items/Latest",
             query: [
                 URLQueryItem(name: "ParentId", value: parentId),
                 URLQueryItem(name: "Limit", value: "\(limit)"),
@@ -416,7 +455,7 @@ final class EmbyClient {
         }
         let json = try await requestJSON(
             base: server.activeURL,
-            path: "/Users/\(server.userId)/Items",
+            path: "/Users/\(Self.pathSegment(server.userId))/Items",
             query: query,
             token: server.accessToken,
             allowInsecureTLS: server.allowInsecureTLS
@@ -456,7 +495,7 @@ final class EmbyClient {
         }
         let json = try await requestJSON(
             base: server.activeURL,
-            path: "/Users/\(server.userId)/Items",
+            path: "/Users/\(Self.pathSegment(server.userId))/Items",
             query: query,
             token: server.accessToken,
             allowInsecureTLS: server.allowInsecureTLS
@@ -467,7 +506,7 @@ final class EmbyClient {
     func fetchBoxSetItems(server: EmbyServer, boxSetId: String, limit: Int = 100) async throws -> [EmbyMediaItem] {
         let json = try await requestJSON(
             base: server.activeURL,
-            path: "/Users/\(server.userId)/Items",
+            path: "/Users/\(Self.pathSegment(server.userId))/Items",
             query: [
                 URLQueryItem(name: "ParentId", value: boxSetId),
                 URLQueryItem(name: "SortBy", value: "PremiereDate,ProductionYear,SortName"),
@@ -481,13 +520,14 @@ final class EmbyClient {
         return parseItemsArray(from: json, serverId: server.id)
     }
 
-    func fetchFavorites(server: EmbyServer, limit: Int = 80) async throws -> [EmbyMediaItem] {
+    func fetchFavorites(server: EmbyServer, start: Int = 0, limit: Int = 80) async throws -> MediaPage {
         let json = try await requestJSON(
             base: server.activeURL,
-            path: "/Users/\(server.userId)/Items",
+            path: "/Users/\(Self.pathSegment(server.userId))/Items",
             query: [
                 URLQueryItem(name: "Recursive", value: "true"),
                 URLQueryItem(name: "Filters", value: "IsFavorite"),
+                URLQueryItem(name: "StartIndex", value: String(start)),
                 URLQueryItem(name: "IncludeItemTypes", value: "Movie,Series,Episode,Video"),
                 URLQueryItem(name: "SortBy", value: "SortName"),
                 URLQueryItem(name: "Limit", value: "\(limit)"),
@@ -496,13 +536,13 @@ final class EmbyClient {
             token: server.accessToken,
             allowInsecureTLS: server.allowInsecureTLS
         )
-        return parseItemsArray(from: json, serverId: server.id)
+        return try mediaPage(json, serverId: server.id, start: start, limit: limit)
     }
 
     func fetchItemDetail(server: EmbyServer, itemId: String, timeout: TimeInterval? = nil) async throws -> EmbyMediaItem {
         let json = try await requestJSON(
             base: server.activeURL,
-            path: "/Users/\(server.userId)/Items/\(itemId)",
+            path: "/Users/\(Self.pathSegment(server.userId))/Items/\(Self.pathSegment(itemId))",
             query: [
                 URLQueryItem(name: "Fields", value: "Overview,Genres,Studios,People,MediaSources,UserData,OriginalTitle,OfficialRating")
             ],
@@ -520,7 +560,7 @@ final class EmbyClient {
     func fetchSeasons(server: EmbyServer, seriesId: String) async throws -> [EmbyMediaItem] {
         let json = try await requestJSON(
             base: server.activeURL,
-            path: "/Shows/\(seriesId)/Seasons",
+            path: "/Shows/\(Self.pathSegment(seriesId))/Seasons",
             query: [
                 URLQueryItem(name: "UserId", value: server.userId),
                 URLQueryItem(name: "Fields", value: "Overview,UserData")
@@ -607,7 +647,7 @@ final class EmbyClient {
         if let season, !season.isEmpty {
             PlaybackLogger.shared.record(level: "info", category: "episodes", message: "trying season folder")
             let folder = try await episodePages(
-                server: server, path: "/Users/\(server.userId)/Items",
+                server: server, path: "/Users/\(Self.pathSegment(server.userId))/Items",
                 query: [
                     URLQueryItem(name: "ParentId", value: season),
                     URLQueryItem(name: "IncludeItemTypes", value: "Episode"),
@@ -625,7 +665,7 @@ final class EmbyClient {
 
     func fetchEpisodes(server: EmbyServer, seriesId: String, seasonId: String?, lightweight: Bool = false) async throws -> [EmbyMediaItem] {
         try await episodePages(
-            server: server, path: "/Shows/\(seriesId)/Episodes",
+            server: server, path: "/Shows/\(Self.pathSegment(seriesId))/Episodes",
             query: [
                 URLQueryItem(name: "UserId", value: server.userId),
                 URLQueryItem(name: "Fields", value: lightweight ? "UserData" : "Overview,MediaSources,UserData")
@@ -681,7 +721,7 @@ final class EmbyClient {
     func fetchSimilar(server: EmbyServer, itemId: String, limit: Int = 12) async throws -> [EmbyMediaItem] {
         let json = try await requestJSON(
             base: server.activeURL,
-            path: "/Items/\(itemId)/Similar",
+            path: "/Items/\(Self.pathSegment(itemId))/Similar",
             query: [
                 URLQueryItem(name: "UserId", value: server.userId),
                 URLQueryItem(name: "Limit", value: "\(limit)"),
@@ -780,6 +820,7 @@ final class EmbyClient {
 
         // Fetch fresh PlaybackInfo to ensure accurate DirectStreamUrl & MediaSources
         let sources: [EmbyMediaSource]
+        var sessionID: String?
         var playbackQuery = [
             URLQueryItem(name: "UserId", value: server.userId),
             URLQueryItem(name: "IsPlayback", value: preview ? "false" : "true"),
@@ -792,7 +833,7 @@ final class EmbyClient {
         do {
             let rawResp = try await requestJSON(
                 base: server.activeURL,
-                path: "/Items/\(item.id)/PlaybackInfo",
+                path: "/Items/\(Self.pathSegment(item.id))/PlaybackInfo",
                 method: "POST",
                 query: playbackQuery,
                 body: [
@@ -840,6 +881,7 @@ final class EmbyClient {
                   let rawSources = info["MediaSources"] as? [[String: Any]] else {
                 throw EmbyClientError.noPlayableStream
             }
+            sessionID = (info["PlaySessionId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             sources = rawSources.compactMap(parseMediaSource)
         } catch EmbyClientError.httpError(let status, _) where [405, 501].contains(status) {
             // Older servers explicitly lacking this endpoint only.
@@ -860,6 +902,7 @@ final class EmbyClient {
         let serverOriginURL = URL(string: server.activeURL)
         var streamURL: URL
         var isTranscoding = false
+        var method: EmbyPlaybackSession.Method = .directStream
         if let directPath = selectedSource.directStreamUrl, !directPath.isEmpty {
             if directPath.lowercased().hasPrefix("http://") || directPath.lowercased().hasPrefix("https://"),
                let direct = URL(string: directPath) {
@@ -876,6 +919,7 @@ final class EmbyClient {
                   selectedSource.supportsTranscoding,
                   let transcodePath = selectedSource.transcodingUrl, !transcodePath.isEmpty {
             isTranscoding = true
+            method = .transcode
             if transcodePath.lowercased().hasPrefix("http://") || transcodePath.lowercased().hasPrefix("https://"),
                let direct = URL(string: transcodePath) {
                 streamURL = direct
@@ -887,6 +931,7 @@ final class EmbyClient {
                 )
             }
         } else {
+            method = .directPlay
             var q = [
                 URLQueryItem(name: "Static", value: "true"),
                 URLQueryItem(name: "api_key", value: server.accessToken),
@@ -896,7 +941,7 @@ final class EmbyClient {
             if let container = selectedSource.container, !container.isEmpty {
                 q.append(URLQueryItem(name: "Container", value: container))
             }
-            streamURL = try buildURL(base: server.activeURL, path: "/Videos/\(item.id)/stream", query: q)
+            streamURL = try buildURL(base: server.activeURL, path: "/Videos/\(Self.pathSegment(item.id))/stream", query: q)
         }
 
         let streamIsSameOrigin: Bool = {
@@ -909,6 +954,14 @@ final class EmbyClient {
         // cross-origin 302 redirects verbatim, which leaks tokens to third-party CDNs and causes
         // presigned cloud storage (S3/R2/OSS/OneDrive/115) to reject requests with HTTP 400 Bad Request.
         if streamIsSameOrigin {
+            let query = URLComponents(url: streamURL, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            if sessionID?.isEmpty != false {
+                sessionID = query.first { $0.name.lowercased() == "playsessionid" }?.value
+            }
+            if !isTranscoding, selectedSource.supportsDirectPlay,
+               query.contains(where: { $0.name.lowercased() == "static" && $0.value?.lowercased() == "true" }) {
+                method = .directPlay
+            }
             streamURL = Self.ensureQueryAPIKey(url: streamURL, token: server.accessToken)
         }
 
@@ -930,7 +983,7 @@ final class EmbyClient {
                 let ext = stream.codec ?? "srt"
                 subURL = try? buildURL(
                     base: server.activeURL,
-                    path: "/Videos/\(item.id)/\(selectedSource.id)/Subtitles/\(stream.index)/Stream.\(ext)",
+                    path: "/Videos/\(Self.pathSegment(item.id))/\(Self.pathSegment(selectedSource.id))/Subtitles/\(stream.index)/Stream.\(Self.pathSegment(ext))",
                     query: [URLQueryItem(name: "api_key", value: server.accessToken)]
                 )
             }
@@ -942,6 +995,7 @@ final class EmbyClient {
                     url: subURL,
                     headers: sameOrigin ? imageAuthHeaders(for: server) : [:],
                     allowSelfSigned: sameOrigin && server.allowInsecureTLS,
+                    isEmby: true,
                     fileExtension: Self.subtitleFileExtension(deliveryURL: subURL, codec: stream.codec)
                 ))
             }
@@ -956,19 +1010,13 @@ final class EmbyClient {
             mediaSourceId: selectedSource.id,
             selectedSource: selectedSource,
             isTranscoding: isTranscoding,
-            externalSubtitles: externalSubs
+            externalSubtitles: externalSubs,
+            playbackSession: EmbyPlaybackSession(id: sessionID?.isEmpty == false ? sessionID : nil, method: method)
         )
     }
 
-    func reportPlaybackStart(server: EmbyServer, itemId: String, mediaSourceId: String?, positionSeconds: Double) async {
-        var body: [String: Any] = [
-            "ItemId": itemId,
-            "PositionTicks": Int64(positionSeconds * 10_000_000),
-            "CanSeek": true,
-            "IsPaused": false,
-            "PlayMethod": "DirectStream"
-        ]
-        if let mediaSourceId { body["MediaSourceId"] = mediaSourceId }
+    func reportPlaybackStart(server: EmbyServer, itemId: String, mediaSourceId: String?, session: EmbyPlaybackSession, positionSeconds: Double) async {
+        let body = session.report(itemId: itemId, sourceId: mediaSourceId, position: positionSeconds, paused: false)
         _ = try? await requestJSON(
             base: server.activeURL,
             path: "/Sessions/Playing",
@@ -979,15 +1027,8 @@ final class EmbyClient {
         )
     }
 
-    func reportPlaybackProgress(server: EmbyServer, itemId: String, mediaSourceId: String?, positionSeconds: Double, isPaused: Bool) async {
-        var body: [String: Any] = [
-            "ItemId": itemId,
-            "PositionTicks": Int64(positionSeconds * 10_000_000),
-            "CanSeek": true,
-            "IsPaused": isPaused,
-            "PlayMethod": "DirectStream"
-        ]
-        if let mediaSourceId { body["MediaSourceId"] = mediaSourceId }
+    func reportPlaybackProgress(server: EmbyServer, itemId: String, mediaSourceId: String?, session: EmbyPlaybackSession, positionSeconds: Double, isPaused: Bool) async {
+        let body = session.report(itemId: itemId, sourceId: mediaSourceId, position: positionSeconds, paused: isPaused)
         _ = try? await requestJSON(
             base: server.activeURL,
             path: "/Sessions/Playing/Progress",
@@ -998,12 +1039,8 @@ final class EmbyClient {
         )
     }
 
-    func reportPlaybackStopped(server: EmbyServer, itemId: String, mediaSourceId: String?, positionSeconds: Double) async {
-        var body: [String: Any] = [
-            "ItemId": itemId,
-            "PositionTicks": Int64(positionSeconds * 10_000_000)
-        ]
-        if let mediaSourceId { body["MediaSourceId"] = mediaSourceId }
+    func reportPlaybackStopped(server: EmbyServer, itemId: String, mediaSourceId: String?, session: EmbyPlaybackSession, positionSeconds: Double) async {
+        let body = session.report(itemId: itemId, sourceId: mediaSourceId, position: positionSeconds, paused: nil)
         _ = try? await requestJSON(
             base: server.activeURL,
             path: "/Sessions/Playing/Stopped",
@@ -1017,7 +1054,7 @@ final class EmbyClient {
     func setFavorite(server: EmbyServer, itemId: String, isFavorite: Bool) async throws {
         _ = try await requestJSON(
             base: server.activeURL,
-            path: "/Users/\(server.userId)/FavoriteItems/\(itemId)",
+            path: "/Users/\(Self.pathSegment(server.userId))/FavoriteItems/\(Self.pathSegment(itemId))",
             method: isFavorite ? "POST" : "DELETE",
             token: server.accessToken,
             allowInsecureTLS: server.allowInsecureTLS
@@ -1027,7 +1064,7 @@ final class EmbyClient {
     func setPlayed(server: EmbyServer, itemId: String, isPlayed: Bool) async throws {
         _ = try await requestJSON(
             base: server.activeURL,
-            path: "/Users/\(server.userId)/PlayedItems/\(itemId)",
+            path: "/Users/\(Self.pathSegment(server.userId))/PlayedItems/\(Self.pathSegment(itemId))",
             method: isPlayed ? "POST" : "DELETE",
             token: server.accessToken,
             allowInsecureTLS: server.allowInsecureTLS
@@ -1041,9 +1078,9 @@ final class EmbyClient {
         let path: String
         switch kind {
         case .primary, .thumb:
-            path = "/Items/\(itemId)/Images/Primary"
+            path = "/Items/\(Self.pathSegment(itemId))/Images/Primary"
         case .backdrop:
-            path = "/Items/\(itemId)/Images/Backdrop/0"
+            path = "/Items/\(Self.pathSegment(itemId))/Images/Backdrop/0"
         }
         return try? buildURL(
             base: server.activeURL,
@@ -1063,7 +1100,7 @@ final class EmbyClient {
             if let tag = item.primaryImageTag {
                 return try? buildURL(
                     base: server.activeURL,
-                    path: "/Items/\(item.id)/Images/Primary",
+                    path: "/Items/\(Self.pathSegment(item.id))/Images/Primary",
                     query: [
                         URLQueryItem(name: "maxWidth", value: "\(maxWidth)"),
                         URLQueryItem(name: "tag", value: tag),
@@ -1075,7 +1112,7 @@ final class EmbyClient {
             if let seriesId = item.seriesId {
                 return try? buildURL(
                     base: server.activeURL,
-                    path: "/Items/\(seriesId)/Images/Primary",
+                    path: "/Items/\(Self.pathSegment(seriesId))/Images/Primary",
                     query: [
                         URLQueryItem(name: "maxWidth", value: "\(maxWidth)"),
                         URLQueryItem(name: "quality", value: "90"),
@@ -1089,7 +1126,7 @@ final class EmbyClient {
             if let tag = item.backdropImageTag {
                 return try? buildURL(
                     base: server.activeURL,
-                    path: "/Items/\(item.id)/Images/Backdrop/0",
+                    path: "/Items/\(Self.pathSegment(item.id))/Images/Backdrop/0",
                     query: [
                         URLQueryItem(name: "maxWidth", value: "\(maxWidth)"),
                         URLQueryItem(name: "tag", value: tag),
@@ -1101,7 +1138,7 @@ final class EmbyClient {
             if let pid = item.parentBackdropItemId, let tag = item.parentBackdropImageTag {
                 return try? buildURL(
                     base: server.activeURL,
-                    path: "/Items/\(pid)/Images/Backdrop/0",
+                    path: "/Items/\(Self.pathSegment(pid))/Images/Backdrop/0",
                     query: [
                         URLQueryItem(name: "maxWidth", value: "\(maxWidth)"),
                         URLQueryItem(name: "tag", value: tag),
@@ -1113,7 +1150,7 @@ final class EmbyClient {
             if let seriesId = item.seriesId {
                 return try? buildURL(
                     base: server.activeURL,
-                    path: "/Items/\(seriesId)/Images/Backdrop/0",
+                    path: "/Items/\(Self.pathSegment(seriesId))/Images/Backdrop/0",
                     query: [
                         URLQueryItem(name: "maxWidth", value: "\(maxWidth)"),
                         URLQueryItem(name: "quality", value: "90"),
@@ -1127,7 +1164,7 @@ final class EmbyClient {
             if let tag = item.primaryImageTag {
                 return try? buildURL(
                     base: server.activeURL,
-                    path: "/Items/\(item.id)/Images/Primary",
+                    path: "/Items/\(Self.pathSegment(item.id))/Images/Primary",
                     query: [
                         URLQueryItem(name: "maxWidth", value: "\(maxWidth)"),
                         URLQueryItem(name: "tag", value: tag),

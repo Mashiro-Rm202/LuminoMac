@@ -44,21 +44,27 @@ enum SystemProxyDetector {
         return nil
     }
 
+    nonisolated static func isLANHost(_ host: String) -> Bool {
+        let name = host.lowercased()
+        if name.hasSuffix(".local") && name.count > 6 { return true }
+        let parts = name.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return false }
+        let bytes = parts.compactMap { UInt8($0) }
+        guard bytes.count == 4, bytes.map(String.init).joined(separator: ".") == name else { return false }
+        return bytes[0] == 10 || (bytes[0] == 192 && bytes[1] == 168) ||
+               (bytes[0] == 172 && (16...31).contains(bytes[1]))
+    }
+
     nonisolated static func isLocalOrPrivateHost(_ host: String) -> Bool {
         let lower = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if lower == "localhost" || lower == "::1" || lower == "127.0.0.1" || lower.hasSuffix(".local") {
             return true
         }
-        if lower.hasPrefix("127.") || lower.hasPrefix("10.") || lower.hasPrefix("192.168.") {
-            return true
+        if lower.hasPrefix("127.") {
+            let octets = lower.split(separator: ".", omittingEmptySubsequences: false)
+            return octets.count == 4 && octets.allSatisfy { UInt8($0) != nil }
         }
-        if lower.hasPrefix("172.") {
-            let parts = lower.split(separator: ".")
-            if parts.count == 4, let second = Int(parts[1]), (16...31).contains(second) {
-                return true
-            }
-        }
-        return false
+        return lower == "[::1]" || isLANHost(lower)
     }
 }
 
@@ -605,6 +611,8 @@ enum StreamResolver {
         guard let finalVideoURL = streamURL else {
             throw StreamResolverError.noPlayableURL
         }
+        _ = try validateURL(finalVideoURL.absoluteString)
+        if let audioURL { _ = try validateURL(audioURL.absoluteString) }
 
         if let overrideReferer = sanitizeHeaderValue(overrideReferer) {
             setHeaderCaseInsensitive(&mergedHeaders, key: "Referer", value: overrideReferer)

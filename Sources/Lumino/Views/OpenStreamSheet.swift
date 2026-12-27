@@ -144,7 +144,9 @@ struct OpenStreamSheet: View {
                         Image(systemName: "network")
                             .font(.system(size: 11.5))
                             .foregroundStyle(palette.secondaryText)
-                        Text("已自动识别系统代理：\(detectedProxy)")
+                        Text(SystemProxyDetector.mpvCompatibleHTTPProxy(detectedProxy) == nil
+                            ? "播放器直连，代理请启用 HTTP 或混合端口"
+                            : "已检测到系统 HTTP 代理")
                             .font(.system(size: 11.5, design: .monospaced))
                             .foregroundStyle(palette.tertiaryText)
                             .lineLimit(1)
@@ -264,12 +266,7 @@ struct OpenStreamSheet: View {
         .onAppear {
             hasYtDlp = StreamResolver.locateYtDlp() != nil
             detectedProxy = SystemProxyDetector.currentProxyURL()
-            // Convenience: if clipboard already holds a valid stream/share URL and input is empty, prefill it
-            if urlText.isEmpty,
-               let clip = NSPasteboard.general.string(forType: .string),
-               let extracted = StreamResolver.extractShareURL(from: clip) {
-                urlText = extracted
-            }
+
         }
         .onDisappear {
             resolveTask?.cancel()

@@ -6,7 +6,11 @@ struct SettingsView: View {
 
     @State private var cacheSizeText: String = "计算中..."
     @State private var isClearingCache: Bool = false
+    @State private var confirmCredentialChange = false
     @State private var newBlacklistKeyword: String = ""
+    @State private var newRegex = ""
+    @State private var regexError: String?
+    @State private var saveTask: Task<Void, Never>?
 
     var body: some View {
         ScrollView {
@@ -237,6 +241,11 @@ struct SettingsView: View {
                     .toggleStyle(.switch).tint(palette.success)
 
                     Divider().overlay(palette.border)
+                    Toggle("跨视频记住倍速", isOn: $store.preferences.rememberSpeed)
+                        .toggleStyle(.switch).tint(palette.success)
+                    Text("关闭后，新打开的视频以原速播放，连续选集仍沿用本次倍速。")
+                        .font(.caption).foregroundStyle(palette.secondaryText)
+                    Divider().overlay(palette.border)
                     Toggle(isOn: $store.preferences.speedShortcuts) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("倍速快捷键")
@@ -294,17 +303,21 @@ struct SettingsView: View {
                             Text("弹弹play 兼容接口地址")
                                 .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundStyle(palette.secondaryText)
+                            if store.preferences.danmaku.needsOfficialCredentials {
+                                Text("官方接口需要密钥，自建接口按服务端要求填写。")
+                                    .font(.caption).foregroundStyle(palette.warning)
+                            }
                             TextField("https://api.dandanplay.net 或自建服务地址", text: $store.preferences.danmaku.customApiURL)
                                 .textFieldStyle(.roundedBorder)
 
                             HStack(spacing: 12) {
                                 VStack(alignment: .leading, spacing: 4) {
-                                    Text("AppId（选填）").font(.system(size: 11.5)).foregroundStyle(palette.secondaryText)
+                                    Text("AppId（官方必填）").font(.system(size: 11.5)).foregroundStyle(palette.secondaryText)
                                     TextField("官方开放平台 AppId", text: $store.preferences.danmaku.appId)
                                         .textFieldStyle(.roundedBorder)
                                 }
                                 VStack(alignment: .leading, spacing: 4) {
-                                    Text("AppSecret（选填）").font(.system(size: 11.5)).foregroundStyle(palette.secondaryText)
+                                    Text("AppSecret（官方必填）").font(.system(size: 11.5)).foregroundStyle(palette.secondaryText)
                                     SecureField("官方开放平台 AppSecret", text: $store.preferences.danmaku.appSecret)
                                         .textFieldStyle(.roundedBorder)
                                 }
@@ -371,6 +384,25 @@ struct SettingsView: View {
 
                     // Keyword blacklist
                     VStack(alignment: .leading, spacing: 8) {
+                        Text("弹幕正则屏蔽").font(.system(size: 13.5, weight: .semibold))
+                        HStack {
+                            TextField("最多 64 条，耗时过长的规则会跳过", text: $newRegex)
+                                .textFieldStyle(.roundedBorder)
+                                .onSubmit { addRegex() }
+                            Button("添加规则") { addRegex() }
+                                .buttonStyle(LuminoPrimaryButtonStyle(compact: true))
+                        }
+                        if let regexError { Text(regexError).font(.caption).foregroundStyle(palette.warning) }
+                        if !store.preferences.danmaku.regexBlacklist.isEmpty {
+                            Text("已保存的正则屏蔽规则").font(.subheadline)
+                            ForEach(Array(store.preferences.danmaku.regexBlacklist.enumerated()), id: \.offset) { _, rule in
+                                HStack {
+                                    Text(rule).lineLimit(1)
+                                    Spacer()
+                                    Button("移除") { store.preferences.danmaku.regexBlacklist.removeAll { $0 == rule } }
+                                }
+                            }
+                        }
                         Text("弹幕关键词屏蔽")
                             .font(.system(size: 13.5, weight: .semibold))
                         HStack(spacing: 8) {
@@ -418,11 +450,11 @@ struct SettingsView: View {
                         }
                     )) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Emby 视频流始终使用系统代理")
+                            Text("Emby 媒体与接口使用系统 HTTP 代理")
                                 .font(.system(size: 13.5, weight: .semibold))
                             Text(
-                                detectedHTTPProxy.map { "开启后所有非局域网 Emby 视频流均走系统代理（当前：\($0)）；默认关闭以节省代理流量" }
-                                ?? "开启后非局域网 Emby 视频流将走 macOS 系统 HTTP 代理（当前未检测到系统 HTTP 代理）；默认关闭"
+                                detectedHTTPProxy.map { "用于非局域网的视频、海报、字幕与接口请求（\(URL(string: $0)?.host ?? "已配置")）" }
+                                ?? "未检测到兼容的 HTTP 代理，将使用直连。仅 SOCKS5 时请启用 HTTP 或混合端口"
                             )
                             .font(.system(size: 12))
                             .foregroundStyle(palette.secondaryText)
@@ -479,6 +511,25 @@ struct SettingsView: View {
                     }
                 }
 
+                settingsCard(title: "登录凭证", icon: "key") {
+                    Toggle("将服务器令牌与弹幕密钥存入钥匙串", isOn: Binding(
+                        get: { store.protectsCredentials }, set: { _ in confirmCredentialChange = true }
+                    ))
+                    .toggleStyle(.switch)
+                    .disabled(store.isStoreWriteBlocked)
+                    .alert(store.protectsCredentials ? "恢复旧版兼容格式？" : "将登录凭证迁移至本机钥匙串？",
+                           isPresented: $confirmCredentialChange) {
+                        Button("取消", role: .cancel) {}
+                        Button("确认") { store.setCredentialProtection(!store.protectsCredentials) }
+                    } message: {
+                        Text(store.protectsCredentials
+                            ? "主配置和备份将重新以明文保存凭证。"
+                            : "将验证钥匙串后再更新主配置和备份。其他 Mac 不能仅靠这两个文件恢复登录。历史故障副本不会被修改。")
+                    }
+                    Text("开启后需允许访问本机登录钥匙串。如需使用 1.5.1 或更早版本，请先关闭此选项。")
+                        .font(.caption).foregroundStyle(palette.secondaryText)
+                }
+
                 // Cache & About
                 settingsCard(title: "缓存与关于", icon: "info.circle") {
                     HStack {
@@ -532,7 +583,20 @@ struct SettingsView: View {
             cacheSizeText = await LuminoImageCache.shared.diskCacheSizeStringAsync()
         }
         .onChange(of: store.preferences) { _, _ in
-            store.saveToDisk()
+            saveTask?.cancel()
+            saveTask = Task { @MainActor in
+                do { try await Task.sleep(for: .milliseconds(400)) } catch { return }
+                guard !Task.isCancelled else { return }
+                store.saveToDisk()
+                saveTask = nil
+            }
+        }
+        .onDisappear {
+            if let saveTask {
+                saveTask.cancel()
+                self.saveTask = nil
+                store.saveToDisk()
+            }
         }
     }
 
@@ -551,6 +615,24 @@ struct SettingsView: View {
         .padding(18)
         .frame(maxWidth: .infinity, alignment: .leading)
         .luminoSurfaceCard(radius: 16)
+    }
+
+    private func addRegex() {
+        let rule = newRegex.trimmingCharacters(in: .whitespacesAndNewlines)
+        regexError = nil
+        guard !rule.isEmpty else { return }
+        guard rule.utf8.count <= 512, store.preferences.danmaku.regexBlacklist.count < 64 else {
+            regexError = "最多保存 64 条规则，每条最多 512 字节。"
+            return
+        }
+        guard (try? NSRegularExpression(pattern: rule, options: .caseInsensitive)) != nil else {
+            regexError = "正则表达式格式有误。"
+            return
+        }
+        if !store.preferences.danmaku.regexBlacklist.contains(rule) {
+            store.preferences.danmaku.regexBlacklist.append(rule)
+        }
+        newRegex = ""
     }
 
     private func addKeyword() {

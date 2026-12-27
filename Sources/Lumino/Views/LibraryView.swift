@@ -26,7 +26,10 @@ struct LibraryView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.luminoPalette) private var palette
 
-    @State private var selectedLibraryId: String? = nil
+    private var selectedLibraryId: String? {
+        get { store.selectedLibraryId }
+        nonmutating set { store.selectedLibraryId = newValue }
+    }
     @State private var selectedTypeFilter: String = "Movie,Series"
     @State private var sortOption: LibrarySortOption = .dateCreated
     @State private var items: [EmbyMediaItem] = []

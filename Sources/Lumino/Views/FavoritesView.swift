@@ -37,7 +37,12 @@ struct FavoritesView: View {
             Divider().overlay(palette.border)
 
             if let server = store.activeServer {
-                if store.favoriteItems.isEmpty {
+                if let error = store.favoritesError {
+                    Text(error).foregroundStyle(palette.warning).padding()
+                }
+                if store.favoriteItems.isEmpty && store.loadingFavorites {
+                    ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if store.favoriteItems.isEmpty {
                     VStack(spacing: 12) {
                         Image(systemName: "heart")
                             .font(.system(size: 38))
@@ -66,6 +71,15 @@ struct FavoritesView: View {
                             }
                         }
                         .padding(26)
+                        if store.loadingFavorites {
+                            ProgressView().padding()
+                        } else if store.hasMoreFavorites {
+                            Button("加载更多") {
+                                Task { await store.refreshFavorites(more: true) }
+                            }
+                            .buttonStyle(LuminoGlassButtonStyle(compact: true))
+                            .padding(.bottom, 24)
+                        }
                     }
                 }
             } else {
@@ -84,7 +98,7 @@ struct FavoritesView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .task {
+        .task(id: store.serverRevision) {
             await store.refreshFavorites()
         }
     }

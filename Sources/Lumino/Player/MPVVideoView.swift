@@ -18,6 +18,23 @@ final class LuminoMetalLayer: CAMetalLayer {
     private var desiredEDR: Bool = false
     private var currentColorspaceName: CFString?
 
+    #if LUMINO_RENDER_CHECKS
+    // Only the isolated render suite reads pixels. Keep production drawables framebuffer-only.
+    private var renderedTexture: MTLTexture?
+    var testTexture: MTLTexture? { stateLock.withLock { renderedTexture } }
+    override var framebufferOnly: Bool {
+        get { false }
+        set { super.framebufferOnly = false }
+    }
+    override func nextDrawable() -> CAMetalDrawable? {
+        let drawable = super.nextDrawable()
+        if let drawable {
+            stateLock.withLock { renderedTexture = drawable.texture }
+        }
+        return drawable
+    }
+    #endif
+
     override init() {
         super.init()
         configureDefaults()

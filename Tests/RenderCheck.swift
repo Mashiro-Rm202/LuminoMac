@@ -107,6 +107,24 @@ struct EpisodeTestButton: PrimitiveButtonStyle {
         }
     }
 
+    private static func sampleHDR(_ texture: MTLTexture, x: Int) throws -> Float {
+        guard texture.pixelFormat == .rgba16Float, !texture.isFramebufferOnly,
+              let command = texture.device.makeCommandQueue()?.makeCommandBuffer(),
+              let copy = command.makeBlitCommandEncoder(),
+              let data = texture.device.makeBuffer(length: 256, options: .storageModeShared) else {
+            throw NSError(domain: "HDR readback", code: 1)
+        }
+        copy.copy(from: texture, sourceSlice: 0, sourceLevel: 0,
+                  sourceOrigin: MTLOrigin(x: x, y: texture.height / 2, z: 0),
+                  sourceSize: MTLSize(width: 1, height: 1, depth: 1), to: data,
+                  destinationOffset: 0, destinationBytesPerRow: 256, destinationBytesPerImage: 256)
+        copy.endEncoding()
+        command.commit()
+        command.waitUntilCompleted()
+        if let error = command.error { throw error }
+        return Float(data.contents().load(as: Float16.self))
+    }
+
     private static func makeHDR10SampleMP4(at url: URL, width: Int = 320, height: Int = 180, frameCount: Int = 30) async throws {
         if FileManager.default.fileExists(atPath: url.path) {
             try FileManager.default.removeItem(at: url)
@@ -166,7 +184,7 @@ struct EpisodeTestButton: PrimitiveButtonStyle {
                 for y in 0..<height {
                     let row = yBase.advanced(by: y * bpr).assumingMemoryBound(to: UInt16.self)
                     for x in 0..<width {
-                        row[x] = UInt16((x < width / 2 ? 420 : 620) << 6)
+                        row[x] = UInt16((x < width / 2 ? 509 : 723) << 6)
                     }
                 }
             }
@@ -175,7 +193,7 @@ struct EpisodeTestButton: PrimitiveButtonStyle {
                 for y in 0..<(height / 2) {
                     let row = uvBase.advanced(by: y * bpr).assumingMemoryBound(to: UInt16.self)
                     for x in 0..<width {
-                        row[x] = UInt16((x < width / 2 ? 512 : (x % 2 == 0 ? 417 : 564)) << 6)
+                        row[x] = UInt16((512) << 6)
                     }
                 }
             }
@@ -279,11 +297,13 @@ struct EpisodeTestButton: PrimitiveButtonStyle {
                 windowNumber: window.windowNumber, context: nil, characters: char, charactersIgnoringModifiers: char,
                 isARepeat: false, keyCode: code)!)
         }
+        store.preferences.rememberSpeed = false
         store.preferences.speedShortcuts = true
         letter("d", code: 2)
         letter("d", code: 2)
         letter("a", code: 0)
         try await waitFor("D/D/A") { player.speed == 1.1 && !store.preferences.danmaku.enabled }
+        guard store.preferences.defaultSpeed == 1 else { exit(27) }
         letter("s", code: 1)
         try await waitFor("normal speed") { player.speed == 1 }
         letter("s", code: 1)
@@ -300,7 +320,12 @@ struct EpisodeTestButton: PrimitiveButtonStyle {
             isARepeat: true, keyCode: 46)!)
         try await Task.sleep(nanoseconds: 80_000_000)
         guard !player.isMuted else { exit(27) }
-        print("PASS D/D/A, S normal/restore and toggle repeat-key guard")
+        letter("m", code: 46)
+        guard player.isMuted else { exit(27) }
+        letter("m", code: 46)
+        try await Task.sleep(nanoseconds: 150_000_000)
+        guard !player.isMuted else { exit(27) }
+        print("PASS session-only D/D/A, S normal/restore, rapid mute and repeat-key guard")
         NSApp.sendEvent(key(126))
         NSApp.sendEvent(key(126, repeatKey: true))
         NSApp.sendEvent(key(125))
@@ -469,34 +494,44 @@ struct EpisodeTestButton: PrimitiveButtonStyle {
             var hdrEOF: UInt64?
             player.onFileLoaded = { hdrLoaded = $0 }
             player.onEOFReached = { hdrEOF = $0 }
-            let hdrSid = player.load(url: hdrSample, hardwareDecoding: true, anime4KMode: .off)
-            for _ in 0..<200 {
-                try await Task.sleep(nanoseconds: 25_000_000)
-                if hdrLoaded == hdrSid && hdrEOF == hdrSid && layer.pixelFormat == .rgba16Float {
-                    break
+            var reference: Float?
+            for mode in [Anime4KMode.off, .realVideo, .performance, .quality] {
+                let hdrSid = player.load(url: hdrSample, hardwareDecoding: true, anime4KMode: mode)
+                for _ in 0..<200 {
+                    try await Task.sleep(nanoseconds: 25_000_000)
+                    if hdrLoaded == hdrSid && hdrEOF == hdrSid && layer.pixelFormat == .rgba16Float {
+                        break
+                    }
                 }
-            }
-            print(
-                "METAL(HDR10 EDR=2.0)",
-                "vo=\(player.stats.videoOutput)",
-                "range=\(player.stats.dynamicRangeLabel)",
-                "output=\(player.stats.colorOutputMode)",
-                "cs=\(String(describing: layer.colorspace?.name))",
-                "fmt=\(layer.pixelFormat.rawValue)",
-                "wantsEDR=\(layer.wantsExtendedDynamicRangeContent)",
-                "edrMeta=\(String(describing: layer.edrMetadata))"
-            )
-            guard hdrLoaded == hdrSid,
-                  hdrEOF == hdrSid,
-                  player.errorMessage == nil,
-                  player.stats.isHDRContent,
-                  player.stats.colorOutputMode.contains("406 nits"),
-                  layer.pixelFormat == .rgba16Float,
-                  layer.colorspace?.name == CGColorSpace.extendedLinearDisplayP3,
-                  layer.wantsExtendedDynamicRangeContent,
-                  layer.edrMetadata == nil else {
-                print("FAIL: HDR10 did not enter Display P3 Extended Linear EDR mode")
-                exit(5)
+                print(
+                    "METAL(HDR10 EDR=2.0)",
+                    "vo=\(player.stats.videoOutput)",
+                    "range=\(player.stats.dynamicRangeLabel)",
+                    "output=\(player.stats.colorOutputMode)",
+                    "cs=\(String(describing: layer.colorspace?.name))",
+                    "fmt=\(layer.pixelFormat.rawValue)",
+                    "wantsEDR=\(layer.wantsExtendedDynamicRangeContent)",
+                    "edrMeta=\(String(describing: layer.edrMetadata))"
+                )
+                guard hdrLoaded == hdrSid,
+                      hdrEOF == hdrSid,
+                      player.errorMessage == nil,
+                      player.stats.isHDRContent,
+                      player.stats.colorOutputMode.contains("406 nits"),
+                      layer.pixelFormat == .rgba16Float,
+                      layer.colorspace?.name == CGColorSpace.extendedLinearDisplayP3,
+                      layer.wantsExtendedDynamicRangeContent,
+                      layer.edrMetadata == nil else {
+                    print("FAIL: HDR10 did not enter Display P3 Extended Linear EDR mode")
+                    exit(5)
+                }
+
+                guard let texture = layer.testTexture else { exit(6) }
+                let white = try sampleHDR(texture, x: texture.width / 4)
+                let peak = try sampleHDR(texture, x: texture.width * 3 / 4)
+                print("HDR pixels", mode, white, peak)
+                if reference == nil { reference = peak }
+                guard white > 0.15, white < 0.9, peak > 1.25, abs(peak - (reference ?? 0)) < 0.10 else { exit(6) }
             }
 
             // Simulate live screen brightness change (2.0x -> 1.5x EDR)

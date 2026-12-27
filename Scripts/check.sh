@@ -50,7 +50,7 @@ if [[ ! -f "$inc_dir/mpv/client.h" ]]; then
 fi
 test -f "$inc_dir/mpv/client.h"
 sources=()
-while IFS= read -r -d '' file; do sources+=("$file"); done < <(find Sources/Lumino -name '*.swift' ! -name LuminoApp.swift -print0)
+while IFS= read -r -d '' file; do sources+=("$file"); done < <(find Sources/Lumino -name '*.swift' -print0)
 ln -s "$mpv" "$work/libmpv.dylib"
 sdk="/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk"
 if [[ ! -d "$sdk" ]]; then sdk="$(xcrun --show-sdk-path)"; fi
@@ -66,12 +66,14 @@ if [[ -n "$BUILD_ONLY_OUT" ]]; then
     fi
 fi
 swiftc -swift-version 5 -parse-as-library -module-name LuminoChecks \
-  -target arm64-apple-macosx14.0 -sdk "$sdk" -module-cache-path "${TMPDIR:-/tmp}/LuminoAuditModuleCache" \
+  -target arm64-apple-macosx14.0 -sdk "$sdk" -module-cache-path "$PWD/.build/check-module-cache" \
   -I Sources/CLibMPV -I "$inc_dir" -L "$work" -lmpv -Xlinker -rpath -Xlinker "$libs" \
   "${sources[@]}" "${test_args[@]}" -o "$OUT_BIN"
 if [[ -z "$BUILD_ONLY_OUT" ]]; then
     if [[ "$MODE" == "network" ]]; then
         python3 -B Tests/range_server.py "$OUT_BIN"
+    elif [[ "$MODE" == "render" ]] && command -v ffmpeg >/dev/null 2>&1; then
+        python3 -B Tests/range_server.py "$OUT_BIN" --window
     else
         "$OUT_BIN"
     fi

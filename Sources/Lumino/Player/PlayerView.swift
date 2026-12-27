@@ -19,6 +19,8 @@ struct PlayerView: View {
     let onClose: () -> Void
 
     @StateObject private var mpv = MPVController()
+    @StateObject private var nowPlaying = NowPlayingController()
+    @State private var hidPointer = false
     @State private var currentRequest: PlaybackRequest
 
     // PlaybackRequest compares by launch ID. A late season response changes
@@ -31,6 +33,8 @@ struct PlayerView: View {
         var hasNext: Bool { items.indices.contains(index) && index < items.count - 1 }
     }
     @State private var episodes: EpisodeQueue
+    @State private var sessionSpeed = 1.0
+    @State private var lastSpeed = 1.5
 
     @State private var showControls: Bool = true
     @State private var hideControlsTask: Task<Void, Never>?
@@ -58,6 +62,10 @@ struct PlayerView: View {
     // Session, episode switching & reporting state (P1-02, P1-03, P1-04, P2-05)
     @State private var activeSessionId: UInt64 = 0
     @State private var reportID = UUID()
+    // load() publishes its requested start before decode. Keep the last real position
+    // through chained transport retries until the replacement produces a frame.
+    @State private var retryCheckpoint: Double?
+    private var confirmedPosition: Double { retryCheckpoint ?? mpv.timePos }
     @State private var episodeLoadTask: Task<Void, Never>?
     @State private var proxySlowMonitorTask: Task<Void, Never>?
     @State private var episodeLoadVersion: Int = 0
@@ -96,15 +104,15 @@ struct PlayerView: View {
     }
 
     private var canBrowseEpisodes: Bool {
-        episodes.items.count > 1 || currentRequest.embyItem?.type == "Episode"
+        currentRequest.localPlaylist.count > 1 || episodes.items.count > 1 || currentRequest.embyItem?.type == "Episode"
     }
 
     private var hasPreviousEpisode: Bool {
-        episodes.hasPrevious
+        currentRequest.isLocal ? episodes.index > 0 : episodes.hasPrevious
     }
 
     private var hasNextEpisode: Bool {
-        episodes.hasNext
+        currentRequest.isLocal ? currentRequest.localPlaylist.indices.contains(episodes.index + 1) : episodes.hasNext
     }
 
     private var isHUDVisible: Bool {
@@ -193,6 +201,12 @@ struct PlayerView: View {
                         .font(.system(size: 14, weight: .medium))
                         .foregroundStyle(.white)
                         .multilineTextAlignment(.center)
+                    if !currentRequest.isLocal, currentRequest.httpProxy == nil,
+                       !SystemProxyDetector.isLocalOrPrivateHost(currentRequest.streamURL.host ?? ""),
+                       SystemProxyDetector.currentProxyURL()?.lowercased().hasPrefix("socks") == true {
+                        Text("检测到 SOCKS 代理。视频正在直连，如需代理请启用 HTTP 或混合端口。")
+                            .font(.caption).foregroundStyle(palette.warning)
+                    }
                     if let detail = mpv.errorDetail, !detail.isEmpty {
                         Text(detail)
                             .font(.system(size: 11.5, design: .monospaced))
@@ -257,7 +271,9 @@ struct PlayerView: View {
 
             // Auto-play next episode prompt
             if let countdown = nextEpisodeCountdown, hasNextEpisode {
-                let nextItem = episodes.items[episodes.index + 1]
+                let nextTitle = currentRequest.isLocal
+                    ? currentRequest.localPlaylist[episodes.index + 1].deletingPathExtension().lastPathComponent
+                    : episodes.items[episodes.index + 1].displayTitle
                 VStack {
                     Spacer()
                     HStack(spacing: 14) {
@@ -265,7 +281,7 @@ struct PlayerView: View {
                             Text("将在 \(countdown) 秒后自动播放下一集")
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(palette.primary)
-                            Text(nextItem.displayTitle)
+                            Text(nextTitle)
                                 .font(.system(size: 14, weight: .semibold))
                                 .foregroundStyle(.white)
                                 .lineLimit(1)
@@ -318,17 +334,34 @@ struct PlayerView: View {
             if let window = mpv.videoHost?.window ?? NSApp.mainWindow {
                 isFullscreen = window.styleMask.contains(.fullScreen)
             }
+            sessionSpeed = store.preferences.rememberSpeed ? store.preferences.defaultSpeed : 1
+            lastSpeed = store.preferences.previousSpeed
             startPlayback(for: currentRequest)
+            nowPlaying.start { action in
+                guard isPlayerAlive else { return }
+                switch action {
+                case .play:
+                    if mpv.isAtEOF { mpv.togglePlayPause() } else { mpv.setPaused(false) }
+                case .pause: mpv.setPaused(true)
+                case .toggle: mpv.togglePlayPause()
+                case .previous: if hasPreviousEpisode { playEpisode(at: episodes.index - 1) }
+                case .next: if hasNextEpisode { playEpisode(at: episodes.index + 1) }
+                }
+                wakeControls()
+            }
+            updateNowPlaying()
             installKeyboardMonitor()
             wakeControls()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { note in
             guard let window = note.object as? NSWindow, window === mpv.videoHost?.window else { return }
             isFullscreen = true
+            wakeControls()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)) { note in
             guard let window = note.object as? NSWindow, window === mpv.videoHost?.window else { return }
             isFullscreen = false
+            restorePointer()
         }
         .task(id: "\(currentRequest.id)-\(listRetry)") {
             await refreshEpisodes()
@@ -343,10 +376,21 @@ struct PlayerView: View {
         }
         .onChange(of: activePanel) { _, panel in
             if panel != .episodes { episodeFilter = "" }
+            wakeControls()
             mpv.setStatsPanelVisible(panel == .stats)
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { note in
+            if (note.object as? NSWindow) === mpv.videoHost?.window { restorePointer() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
+            if (note.object as? NSWindow) === mpv.videoHost?.window { wakeControls() }
+        }
+        .onChange(of: episodes) { _, _ in updateNowPlaying() }
+        .onChange(of: mpv.isBuffering) { _, _ in updateNowPlaying() }
         .onChange(of: mpv.isPaused) { _, paused in
-            if paused, mpv.hasLoadedFile, playbackPhase == .running {
+            wakeControls()
+            updateNowPlaying()
+            if paused, mpv.hasLoadedFile, playbackPhase == .running, retryCheckpoint == nil {
                 let dur = (mpv.duration > 0 ? mpv.duration : currentRequest.durationHint)
                 recordSessionConfirmedPosition(position: mpv.timePos, duration: dur)
                 if dur > 5 {
@@ -355,6 +399,7 @@ struct PlayerView: View {
             }
         }
         .onChange(of: isHUDVisible) { _, visible in
+            if visible { restorePointer() }
             if store.preferences.liftSubtitleForHUD {
                 mpv.setSubtitleLifted(visible, animated: true)
             }
@@ -366,12 +411,14 @@ struct PlayerView: View {
             guard isPlayerAlive, playbackPhase == .running else { return }
             let duration = (mpv.duration > 0 ? mpv.duration : currentRequest.durationHint)
             if duration > 5 {
-                store.recordProgress(request: currentRequest, position: mpv.timePos, duration: duration)
+                store.recordProgress(request: currentRequest, position: confirmedPosition, duration: duration)
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: AppStore.finishingPlayback)) { _ in
             guard isPlayerAlive else { return }
             isPlayerAlive = false
+            restorePointer()
+            nowPlaying.stop()
             clearPreview()
             episodeLoadTask?.cancel()
             cancelNextEpisodeCountdown()
@@ -381,6 +428,8 @@ struct PlayerView: View {
         }
         .onDisappear {
             isPlayerAlive = false
+            restorePointer()
+            nowPlaying.stop()
             clearPreview()
             episodeLoadVersion += 1
             episodeLoadTask?.cancel()
@@ -861,14 +910,14 @@ struct PlayerView: View {
                         showSpeedPopover.toggle()
                         wakeControls()
                     } label: {
-                        Text(PlaybackSpeedScale.fixedLabel(store.preferences.defaultSpeed))
+                        Text(PlaybackSpeedScale.fixedLabel(sessionSpeed))
                             .font(.system(size: 12, weight: .semibold, design: .monospaced))
                             .monospacedDigit()
                             .lineLimit(1)
                             .foregroundStyle(.white.opacity(0.94))
                             .frame(width: 56, height: 24)
                             .background(
-                                Color.white.opacity(abs(store.preferences.defaultSpeed - 1.0) > 0.001 ? 0.24 : 0.12),
+                                Color.white.opacity(abs(sessionSpeed - 1.0) > 0.001 ? 0.24 : 0.12),
                                 in: RoundedRectangle(cornerRadius: 7, style: .continuous)
                             )
                             .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
@@ -981,7 +1030,29 @@ struct PlayerView: View {
             Divider().overlay(Color.white.opacity(0.12))
 
             if activePanel == .episodes {
-                if episodes.items.count <= 1 {
+                if currentRequest.isLocal {
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 8) {
+                                ForEach(currentRequest.localPlaylist.indices, id: \.self) { idx in
+                                    Button { playEpisode(at: idx) } label: {
+                                        HStack {
+                                            Text("#\(idx + 1)")
+                                            Text(currentRequest.localPlaylist[idx].deletingPathExtension().lastPathComponent)
+                                                .lineLimit(2)
+                                            Spacer()
+                                        }
+                                        .padding(10)
+                                        .background(.white.opacity(idx == episodes.index ? 0.2 : 0.06), in: RoundedRectangle(cornerRadius: 10))
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .id(idx)
+                                }
+                            }.padding()
+                        }.onAppear { proxy.scrollTo(episodes.index, anchor: .center) }
+                    }
+                } else if episodes.items.count <= 1 {
                     VStack(spacing: 12) {
                         if episodeListStatus == nil { ProgressView().tint(.white) }
                         Text(episodeListStatus ?? "正在读取剧集…")
@@ -1031,7 +1102,9 @@ struct PlayerView: View {
         switch activePanel {
         case .tracks: return "音轨与字幕"
         case .danmaku: return "弹幕控制与匹配"
-        case .episodes: return episodes.items.count <= 1 ? "剧集选集" : "剧集选集 (\(episodes.items.count))"
+        case .episodes:
+            if currentRequest.isLocal { return "播放列表 (\(currentRequest.localPlaylist.count))" }
+            return episodes.items.count <= 1 ? "剧集选集" : "剧集选集 (\(episodes.items.count))"
         case .stats: return "实时播放统计"
         case .none: return ""
         }
@@ -1398,7 +1471,8 @@ struct PlayerView: View {
     }
 
     private func episodeRows(_ matches: [EmbyMediaItem]) -> some View {
-        ScrollViewReader { proxy in
+        let filtered = !episodeFilter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 8) {
                     ForEach(Array(matches.enumerated()), id: \.element.id) { idx, ep in
@@ -1409,7 +1483,7 @@ struct PlayerView: View {
                             }
                         } label: {
                             HStack(spacing: 10) {
-                                Text(ep.episodeCode ?? "#\(idx + 1)")
+                                Text(ep.episodeCode ?? "#\((filtered ? episodes.items.firstIndex { $0.id == ep.id } ?? idx : idx) + 1)")
                                     .font(.system(size: 11.5, weight: .bold, design: .monospaced))
                                     .foregroundStyle(isCurrent ? palette.onPrimary : palette.primary)
                                     .padding(.horizontal, 8)
@@ -1439,26 +1513,23 @@ struct PlayerView: View {
                             .contentShape(RoundedRectangle(cornerRadius: 11))
                         }
                         .episodeButtonStyle("row.\(idx)")
-                        .id(idx)
+                        .id(ep.id)
                     }
                 }
                 .padding(16)
             }
             .onAppear {
-                let targetIdx = episodes.index
-                guard targetIdx >= 0 && targetIdx < episodes.items.count else { return }
-                DispatchQueue.main.async {
-                    proxy.scrollTo(targetIdx, anchor: .center)
+                if let id = currentRequest.embyItem?.id { proxy.scrollTo(id, anchor: .center) }
+            }
+            .onChange(of: episodeFilter) { _, _ in
+                if let id = filtered ? matches.first?.id : currentRequest.embyItem?.id {
+                    proxy.scrollTo(id, anchor: filtered ? .top : .center)
                 }
             }
-            .onChange(of: episodeFilter) { _, query in
-                proxy.scrollTo(query.isEmpty ? episodes.index : 0, anchor: query.isEmpty ? .center : .top)
-            }
-            .onChange(of: episodes.index) { _, newIdx in
-                guard newIdx >= 0 && newIdx < episodes.items.count else { return }
-                withAnimation(.easeOut(duration: 0.2)) {
-                    proxy.scrollTo(newIdx, anchor: .center)
-                }
+            .onChange(of: episodes.index) { _, index in
+                guard episodes.items.indices.contains(index) else { return }
+                let id = episodes.items[index].id
+                if matches.contains(where: { $0.id == id }) { proxy.scrollTo(id, anchor: .center) }
             }
         }
     }
@@ -1662,10 +1733,17 @@ struct PlayerView: View {
         clearPreview()
         switchingEpisode = false
         skipAutoNext = false
-        if playbackPhase == .running {
-            closeCurrentPlaybackSession(markPlayed: false, refreshHome: false)
+        // Reopening the same URL for a transport retry must not stop its active transcode.
+        let retry = compatibility || (req.hasFallenBackToProxy && !currentRequest.hasFallenBackToProxy)
+        if playbackPhase == .running, retry {
+            retryCheckpoint = confirmedPosition
+        } else {
+            if playbackPhase == .running {
+                closeCurrentPlaybackSession(markPlayed: false, refreshHome: false)
+            }
+            retryCheckpoint = nil
+            playbackPhase = .loading
         }
-        playbackPhase = .loading
         currentRequest = req
         lastServerReportTime = .distantPast
         cancelNextEpisodeCountdown()
@@ -1702,7 +1780,7 @@ struct PlayerView: View {
             hardwareDecoding: store.preferences.hardwareDecoding,
             anime4KMode: store.preferences.anime4KMode,
             volume: store.preferences.defaultVolume,
-            speed: store.preferences.defaultSpeed,
+            speed: sessionSpeed,
             autoSelectSubtitle: store.preferences.autoSelectSubtitle,
             preferredSubtitleLanguage: store.preferences.preferredSubtitleLanguage,
             subtitleFontName: store.preferences.subtitleFontName,
@@ -1715,10 +1793,13 @@ struct PlayerView: View {
             paused: paused
         )
         activeSessionId = sessionId
+        updateNowPlaying()
 
         mpv.onSubtitleFailure = { showOSD("部分外挂字幕加载失败") }
         mpv.onPlaybackRestart = { sid, position in
             guard isPlayerAlive, sid == activeSessionId else { return }
+            retryCheckpoint = nil
+            defer { updateNowPlaying() }
             if playbackPhase == .running {
                 let dur = mpv.duration > 0 ? mpv.duration : currentRequest.durationHint
                 recordSessionConfirmedPosition(position: position, duration: dur)
@@ -1871,6 +1952,7 @@ struct PlayerView: View {
                     embyItem: item,
                     mediaSourceId: res.mediaSourceId,
                     isTranscoding: res.isTranscoding,
+                    playbackSession: res.playbackSession,
                     externalSubtitles: res.externalSubtitles,
                     playlist: episodes.items,
                     currentIndex: episodes.index
@@ -1886,6 +1968,17 @@ struct PlayerView: View {
     }
 
     private func playEpisode(at index: Int) {
+        if currentRequest.isLocal {
+            guard let next = store.localRequest(currentRequest.localPlaylist, at: index) else {
+                cancelNextEpisodeCountdown()
+                return
+            }
+            activePanel = .none
+            closeCurrentPlaybackSession(markPlayed: false, refreshHome: false)
+            episodes = EpisodeQueue(items: [], index: index)
+            startPlayback(for: next)
+            return
+        }
         guard index >= 0 && index < episodes.items.count,
               let server = currentRequest.server else { return }
         cancelNextEpisodeCountdown()
@@ -1933,6 +2026,7 @@ struct PlayerView: View {
                     embyItem: nextItem,
                     mediaSourceId: res.mediaSourceId,
                     isTranscoding: res.isTranscoding,
+                    playbackSession: res.playbackSession,
                     externalSubtitles: res.externalSubtitles,
                     playlist: playlistSnapshot,
                     currentIndex: index
@@ -1967,6 +2061,7 @@ struct PlayerView: View {
 
         lastServerReportTime = Date()
         let itemId = item.id
+        let session = currentRequest.playbackSession
         let sourceId = currentRequest.mediaSourceId
         let startPos = position
 
@@ -1975,6 +2070,7 @@ struct PlayerView: View {
                 server: server,
                 itemId: itemId,
                 mediaSourceId: sourceId,
+                session: session,
                 positionSeconds: startPos
             )
         }
@@ -1993,12 +2089,14 @@ struct PlayerView: View {
             lastServerReportTime = Date()
             let paused = mpv.isPaused
             let itemId = item.id
+            let session = currentRequest.playbackSession
             let sourceId = currentRequest.mediaSourceId
             store.enqueueProgress(id: reportID) {
                 await EmbyClient.shared.reportPlaybackProgress(
                     server: server,
                     itemId: itemId,
                     mediaSourceId: sourceId,
+                    session: session,
                     positionSeconds: position,
                     isPaused: paused
                 )
@@ -2015,6 +2113,7 @@ struct PlayerView: View {
             return
         }
         closeCurrentPlaybackSession(positionOverride: dur, markPlayed: true, refreshHome: false)
+        updateNowPlaying()
 
         wakeControls()
         autoAdvance(sessionId)
@@ -2071,7 +2170,7 @@ struct PlayerView: View {
         guard playbackPhase == .running else { return }
         playbackPhase = markPlayed ? .ended : .closed
 
-        let pos = positionOverride ?? mpv.timePos
+        let pos = positionOverride ?? confirmedPosition
         let dur = (mpv.duration > 0 ? mpv.duration : currentRequest.durationHint)
         recordSessionConfirmedPosition(position: pos, duration: dur, completed: markPlayed)
         if dur > 5, !checkpointed {
@@ -2082,6 +2181,7 @@ struct PlayerView: View {
            let server = currentRequest.server,
            let item = currentRequest.embyItem {
             let itemId = item.id
+            let session = currentRequest.playbackSession
             let sourceId = currentRequest.mediaSourceId
             store.discardProgress(id: reportID)
             store.enqueueReport {
@@ -2089,6 +2189,7 @@ struct PlayerView: View {
                     server: server,
                     itemId: itemId,
                     mediaSourceId: sourceId,
+                    session: session,
                     positionSeconds: pos
                 )
                 if markPlayed {
@@ -2114,6 +2215,8 @@ struct PlayerView: View {
               currentRequest.httpProxy == nil,
               !currentRequest.hasFallenBackToProxy,
               let proxy = store.embyFallbackHTTPProxy(for: currentRequest.streamURL) else {
+            closeCurrentPlaybackSession(markPlayed: false, refreshHome: false)
+            updateNowPlaying()
             return
         }
         fallbackCurrentEmbyToSystemProxy(
@@ -2240,6 +2343,7 @@ struct PlayerView: View {
             embyItem: req.embyItem,
             mediaSourceId: req.mediaSourceId,
             isTranscoding: req.isTranscoding,
+            playbackSession: req.playbackSession,
             externalSubtitles: req.externalSubtitles,
             playlist: episodes.items,
             currentIndex: episodes.index
@@ -2250,6 +2354,8 @@ struct PlayerView: View {
 
     private func exitPlayer() {
         isPlayerAlive = false
+        restorePointer()
+        nowPlaying.stop()
         clearPreview()
         episodeLoadTask?.cancel()
         proxySlowMonitorTask?.cancel()
@@ -2306,6 +2412,7 @@ struct PlayerView: View {
                 isLoadingDanmaku = false
                 if let warning = searchResult.warnings.first {
                     danmakuStatusText = "弹幕搜索异常：\(warning)"
+                    if autoLoadBest { showOSD(warning) }
                 } else {
                     danmakuStatusText = "未匹配到弹幕，可尝试修改关键词或导入 XML"
                 }
@@ -2486,14 +2593,20 @@ struct PlayerView: View {
     }
 
     private func changeSpeed(_ speed: Double, feedback: Bool = true) {
-        store.preferences.selectSpeed(speed)
-        mpv.setSpeed(store.preferences.defaultSpeed)
-        schedulePreferenceSave()
-        if feedback { showOSD("倍速 " + PlaybackSpeedScale.fixedLabel(store.preferences.defaultSpeed)) }
+        guard speed.isFinite else { return }
+        sessionSpeed = min(PlaybackSpeedScale.maxSpeed, max(PlaybackSpeedScale.minSpeed, (speed * 100).rounded() / 100))
+        if sessionSpeed != 1 { lastSpeed = sessionSpeed }
+        mpv.setSpeed(sessionSpeed)
+        updateNowPlaying()
+        if store.preferences.rememberSpeed {
+            store.preferences.selectSpeed(sessionSpeed)
+            schedulePreferenceSave()
+        }
+        if feedback { showOSD("倍速 " + PlaybackSpeedScale.fixedLabel(sessionSpeed)) }
     }
 
     private var speedMenu: some View {
-        let currentSpeed = store.preferences.defaultSpeed
+        let currentSpeed = sessionSpeed
         let isNormalSpeed = abs(currentSpeed - 1.0) < 0.001
         let canDecrease = currentSpeed > PlaybackSpeedScale.minSpeed + 0.001
         let canIncrease = currentSpeed < PlaybackSpeedScale.maxSpeed - 0.001
@@ -2629,7 +2742,22 @@ struct PlayerView: View {
         wakeControls()
     }
 
+    private func updateNowPlaying() {
+        let playing = playbackPhase == .running && !mpv.isPaused && !mpv.isAtEOF &&
+            !mpv.isBuffering && mpv.hasLoadedFile && mpv.errorMessage == nil
+        nowPlaying.update(title: currentRequest.title, position: mpv.timePos, duration: mpv.duration,
+                          rate: playing ? sessionSpeed : 0, previous: hasPreviousEpisode, next: hasNextEpisode)
+    }
+
+    private func restorePointer() {
+        if hidPointer {
+            NSCursor.setHiddenUntilMouseMoves(false)
+            hidPointer = false
+        }
+    }
+
     private func wakeControls() {
+        restorePointer()
         lastHoverWakeAt = CACurrentMediaTime()
         if !showControls {
             withAnimation(.easeOut(duration: 0.18)) { showControls = true }
@@ -2642,6 +2770,12 @@ struct PlayerView: View {
                 if !isScrubbing && activePanel == .none && !showAnime4KPopover && !showSpeedPopover && !showAspectPopover && !mpv.isPaused {
                     withAnimation(.easeIn(duration: 0.3)) {
                         showControls = false
+                    }
+                    if isFullscreen, isPlayerAlive, playbackPhase == .running, NSApp.isActive,
+                       let host = mpv.videoHost, let window = host.window, window.isKeyWindow,
+                       host.bounds.contains(host.convert(window.mouseLocationOutsideOfEventStream, from: nil)) {
+                        NSCursor.setHiddenUntilMouseMoves(true)
+                        hidPointer = true
                     }
                 }
             }
@@ -2739,9 +2873,9 @@ struct PlayerView: View {
             default:
                 if let ch = event.charactersIgnoringModifiers?.lowercased() {
                     if store.preferences.speedShortcuts && ["a", "s", "d"].contains(ch) {
-                        let speed = store.preferences.defaultSpeed
+                        let speed = sessionSpeed
                         if ch == "s" {
-                            if !event.isARepeat { changeSpeed(speed == 1 ? store.preferences.previousSpeed : 1) }
+                            if !event.isARepeat { changeSpeed(speed == 1 ? lastSpeed : 1) }
                         } else {
                             changeSpeed(speed + (ch == "d" ? 0.1 : -0.1))
                         }
@@ -2757,7 +2891,7 @@ struct PlayerView: View {
                     } else if ch == "m" {
                         if !event.isARepeat {
                             mpv.toggleMute()
-                            showOSD(mpv.isMuted ? "取消静音" : "已静音")
+                            showOSD(mpv.isMuted ? "已静音" : "取消静音")
                         }
                         return nil
                     } else if ch == "d" {

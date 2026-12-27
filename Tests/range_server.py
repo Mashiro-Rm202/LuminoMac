@@ -59,11 +59,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(content)
 
     def do_POST(self):
+        payload = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if self.path.startswith("/Sessions/Playing"):
+            event = json.loads(payload)
+            requests.append((self.path.partition("?")[0], (event["ItemId"], event.get("PlaySessionId"))))
+            self.reply_json('{}')
+            return
         match = re.match(r"/Items/e(\d+)/PlaybackInfo", self.path)
         if match and "IsPlayback=false" not in self.path:
             requests.append(("episode", int(match[1])))
         if match and match[1] != "5":
-            self.reply_json('{"MediaSources":[{"Id":"source","Bitrate":8000000,"DirectStreamUrl":"/indexed.mkv"}]}')
+            self.reply_json(json.dumps({"PlaySessionId": "session-" + match[1], "MediaSources": [
+                {"Id": "source", "Bitrate": 8000000, "DirectStreamUrl": "/indexed.mkv"}
+            ]}))
         elif self.path.startswith("/Items/e5/PlaybackInfo"):
             is_preview = "IsPlayback=false" in self.path
             requests.append(("preview" if is_preview else "switch", 0))
@@ -149,7 +157,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         if self.path == "/redirect.mkv":
             self.send_response(302)
-            self.send_header("Location", "/media.mkv")
+            self.send_header("Location", f"http://127.0.0.1:{alternate.server_port}/media.mkv")
             self.end_headers()
             return
         if self.path == "/retry.mkv" and requests.count((self.path, start)) == 1:
@@ -177,7 +185,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             pass
 
 
-with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server, \
+     http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as alternate:
+    threading.Thread(target=alternate.serve_forever, daemon=True).start()
     threading.Thread(target=server.serve_forever, daemon=True).start()
     args = [sys.argv[1], f"http://127.0.0.1:{server.server_port}"]
     if "--window" in sys.argv:
@@ -191,7 +201,12 @@ with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         assert ("preview budget", 10_000_000) in requests, requests
         assert requests.count(("/next.mkv", 0)) == 1, requests
         assert requests.index(("preview", 0)) < requests.index(("/next.mkv", 0)) < requests.index(("switch", 0))
-        print("PASS loopback window, preview before switch, prefix downloaded once")
+        for episode in ["3", "4", "6"]:
+            pair = ("e" + episode, "session-" + episode)
+            assert ("/Sessions/Playing", pair) in requests, requests
+            assert ("/Sessions/Playing/Stopped", pair) in requests, requests
+        assert ("/Sessions/Playing", ("e5", "formal-session")) in requests, requests
+        print("PASS loopback window, episode session start/stop, preview before switch, prefix downloaded once")
         sys.exit(0)
     subprocess.run(args + (["video"] if video else []), timeout=110, check=True)
     server.shutdown()
@@ -199,7 +214,7 @@ preview_reads = [offset for path, offset in requests if path == "/preview.mkv"]
 assert preview_reads.count(0) == 1 and 5_000_000 in preview_reads, preview_reads
 assert sum(1 for offset in preview_reads if offset < 5_000_000) == 1, preview_reads
 assert ("/redirect.mkv", 0) in requests, requests
-print("PASS prefix fetched once, no duplicate fetch after 13s rewind, seed isolated by URL")
+print("PASS two-port 302, prefix fetched once, no duplicate fetch after 13s rewind, seed isolated by URL")
 assert any(path == '/media.mkv' and start > 20_000_000 for path, start in requests), requests
 assert requests.count(('/retry.mkv', 0)) == 2, requests
 assert requests.count(('/idle.mkv', 0)) == 1, requests

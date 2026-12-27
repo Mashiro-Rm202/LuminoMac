@@ -1,7 +1,49 @@
 import Foundation
 import AppKit
 import ImageIO
+import CFNetwork
 import SwiftUI
+
+// Keep API, artwork and subtitle routing aligned with video on the next request.
+// Separate reusable sessions avoid mutating a session while a transfer is in flight.
+final class EmbyTransport: @unchecked Sendable {
+    static let shared = EmbyTransport()
+    private let lock = NSLock()
+    private var useProxy = false
+    private var routes: [ObjectIdentifier: (String, URLSession)] = [:]
+    func configure(proxy: Bool) { lock.withLock { useProxy = proxy } }
+
+    func session(for url: URL, system: URLSession, direct: URLSession) -> URLSession {
+        guard lock.withLock({ useProxy }), system !== direct,
+              !SystemProxyDetector.isLocalOrPrivateHost(url.host ?? ""),
+              let raw = SystemProxyDetector.mpvCompatibleHTTPProxy(SystemProxyDetector.currentProxyURL())
+        else { return direct }
+        // Mirror mpv's selected HTTP endpoint for both HTTP and HTTPS requests.
+        // Leave proxy authentication and HTTPS proxy negotiation to the system.
+        guard let proxy = URL(string: raw), proxy.scheme?.lowercased() == "http",
+              let host = proxy.host, proxy.user == nil, proxy.password == nil else { return system }
+        return lock.withLock {
+            let key = ObjectIdentifier(system)
+            if let cached = routes[key], cached.0 == raw { return cached.1 }
+            let config = system.configuration
+            let port = proxy.port ?? 80
+            config.connectionProxyDictionary = [
+                kCFNetworkProxiesHTTPEnable as String: 1, kCFNetworkProxiesHTTPProxy as String: host,
+                kCFNetworkProxiesHTTPPort as String: port, kCFNetworkProxiesHTTPSEnable as String: 1,
+                kCFNetworkProxiesHTTPSProxy as String: host, kCFNetworkProxiesHTTPSPort as String: port
+            ]
+            let session = URLSession(configuration: config)
+            routes[key] = (raw, session)
+            return session
+        }
+    }
+
+    static func directSession(_ system: URLSession) -> URLSession {
+        let cfg = system.configuration
+        cfg.connectionProxyDictionary = [:]
+        return URLSession(configuration: cfg)
+    }
+}
 
 // Each request owns its trust exception. Never forward server credentials on
 // a cross-origin redirect. Only public image/subtitle GETs may follow one.
@@ -44,8 +86,21 @@ final class OriginPolicy: NSObject, URLSessionTaskDelegate, Sendable {
             return request
         }
 
-        guard allowsPublicRedirect, url.scheme?.lowercased() == "https",
-              url.user == nil, url.password == nil else { return nil }
+        guard allowsPublicRedirect, url.user == nil, url.password == nil,
+              request.httpMethod == "GET" else { return nil }
+        if url.scheme?.lowercased() != "https" {
+            // Only allow a port change on the very same LAN host. Never downgrade
+            // an HTTPS hop or forward the original account's query credentials.
+            guard origin.scheme == "http", source.scheme == "http", url.scheme == "http",
+                  let host = origin.host?.lowercased(),
+                  SystemProxyDetector.isLANHost(host) || host == "127.0.0.1" || host == "localhost",
+                  source.host?.lowercased() == host, url.host?.lowercased() == host else { return nil }
+        }
+        let sensitive = ["api_key", "x-emby-token", "token", "access_token"]
+        let secrets = URLComponents(url: origin, resolvingAgainstBaseURL: false)?.queryItems?
+            .filter { sensitive.contains($0.name.lowercased()) }.compactMap(\.value) ?? []
+        if let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
+           items.contains(where: { secrets.contains($0.value ?? "") }) { return nil }
         return URLRequest(url: url)
     }
 
@@ -57,22 +112,28 @@ final class OriginPolicy: NSObject, URLSessionTaskDelegate, Sendable {
 
 // The session serializes callbacks for this one task. Reject oversized bodies
 // even when Content-Length is absent or the server expands compressed data.
-private final class ImageTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+final class LimitedTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     static let maximumBytes = 16 * 1024 * 1024
     private let policy: OriginPolicy
+    private let limit: Int
+    private var response: URLResponse?
+    private var tooLarge = false
     private var data = Data()
     private var accepted = false
-    private var completion: CheckedContinuation<Data?, Never>?
+    private var completion: CheckedContinuation<(Data, URLResponse), Error>?
     private let startLock = NSLock()
     private var started = false
 
-    init(_ policy: OriginPolicy) { self.policy = policy }
+    init(_ policy: OriginPolicy, limit: Int = LimitedTransfer.maximumBytes) {
+        self.policy = policy
+        self.limit = limit
+    }
 
-    func fetch(_ request: URLRequest, in session: URLSession) async -> Data? {
+    func fetch(_ request: URLRequest, in session: URLSession) async throws -> (Data, URLResponse) {
         let task = session.dataTask(with: request)
         task.delegate = self
-        return await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
                 startLock.withLock {
                     completion = continuation
                     started = true
@@ -96,13 +157,15 @@ private final class ImageTransfer: NSObject, URLSessionDataDelegate, @unchecked 
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        accepted = (200..<300).contains((response as? HTTPURLResponse)?.statusCode ?? 0)
-            && response.expectedContentLength <= Int64(Self.maximumBytes)
+        self.response = response
+        tooLarge = response.expectedContentLength > Int64(limit)
+        accepted = !tooLarge
         completionHandler(accepted ? .allow : .cancel)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
-        guard accepted, chunk.count <= Self.maximumBytes - data.count else {
+        guard accepted, chunk.count <= limit - data.count else {
+            tooLarge = true
             accepted = false
             dataTask.cancel()
             return
@@ -111,7 +174,15 @@ private final class ImageTransfer: NSObject, URLSessionDataDelegate, @unchecked 
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        completion?.resume(returning: error == nil && accepted ? data : nil)
+        if tooLarge {
+            completion?.resume(throwing: URLError(.dataLengthExceedsMaximum))
+        } else if let error {
+            completion?.resume(throwing: error)
+        } else if let response, accepted {
+            completion?.resume(returning: (data, response))
+        } else {
+            completion?.resume(throwing: URLError(.badServerResponse))
+        }
         completion = nil
     }
 }
@@ -136,6 +207,7 @@ final class LuminoImageCache: @unchecked Sendable {
     private let memoryCache = NSCache<NSString, NSImage>()
     private let diskDirectory: URL
     private let standardSession: URLSession
+    private let directSession: URLSession
     private let lock = NSLock()
     private let ioQueue = DispatchQueue(label: "com.lumino.imagecache.io", qos: .utility)
     private let decodeQueue = DispatchQueue(label: "com.lumino.imagecache.decode", qos: .userInitiated, attributes: .concurrent)
@@ -168,6 +240,7 @@ final class LuminoImageCache: @unchecked Sendable {
         cfg.timeoutIntervalForRequest = 15
         cfg.urlCache = nil
         standardSession = session ?? URLSession(configuration: cfg)
+        directSession = session ?? EmbyTransport.directSession(standardSession)
 
         // Lazy startup disk trim in background
         ioQueue.async { [weak self] in
@@ -201,7 +274,7 @@ final class LuminoImageCache: @unchecked Sendable {
             }
             let gen = startGeneration
             let flightID = UUID()
-            let session = standardSession
+            let session = EmbyTransport.shared.session(for: url, system: standardSession, direct: directSession)
             let task = Task<NSImage?, Never> { [weak self] in
                 defer {
                     self?.removeInFlight(key: memKey, id: flightID)
@@ -220,8 +293,10 @@ final class LuminoImageCache: @unchecked Sendable {
                 for (k, v) in headers {
                     req.setValue(v, forHTTPHeaderField: k)
                 }
-                let transfer = ImageTransfer(OriginPolicy(url, allowSelfSigned: allowInsecureTLS, allowsPublicRedirect: true))
-                guard let data = await transfer.fetch(req, in: session), !Task.isCancelled else { return nil }
+                let transfer = LimitedTransfer(OriginPolicy(url, allowSelfSigned: allowInsecureTLS, allowsPublicRedirect: true))
+                guard let (data, response) = try? await transfer.fetch(req, in: session),
+                      (200..<300).contains((response as? HTTPURLResponse)?.statusCode ?? 0),
+                      !Task.isCancelled else { return nil }
                 let decodeQ = self.decodeQueue
                 let decoded: (image: NSImage, cost: Int)? = await withCheckedContinuation { cont in
                     decodeQ.async {
@@ -275,7 +350,7 @@ final class LuminoImageCache: @unchecked Sendable {
             ioQueue.async {
                 guard self.lock.withLock({ self.cacheGeneration == generation }),
                       let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
-                      size <= ImageTransfer.maximumBytes,
+                      size <= LimitedTransfer.maximumBytes,
                       let data = try? Data(contentsOf: url) else {
                     continuation.resume(returning: nil)
                     return

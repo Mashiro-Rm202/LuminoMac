@@ -2,7 +2,7 @@
 set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd -P)"
-STANDALONE=false
+STANDALONE=true
 STRICT_MACOS14=true
 CODESIGN_ID="${CODESIGN_IDENTITY:--}"
 
@@ -10,6 +10,10 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --standalone)
             STANDALONE=true
+            shift
+            ;;
+        --dev-linked)
+            STANDALONE=false
             shift
             ;;
         --strict-macos14)
@@ -22,7 +26,7 @@ while [[ $# -gt 0 ]]; do
             ;;
         -*)
             echo "Unknown option: $1" >&2
-            echo "Usage: $0 [--standalone] [--strict-macos14] [/path/to/Lumino.app]" >&2
+            echo "Usage: $0 [--standalone|--dev-linked] [--strict-macos14] [/path/to/Lumino.app]" >&2
             exit 1
             ;;
         *)
@@ -71,9 +75,10 @@ fi
 if [[ -d "/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk" ]]; then
     export SDKROOT="/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk"
 fi
-export TMPDIR="/tmp/lumino-tmp"
-export CLANG_MODULE_CACHE_PATH="/tmp/lumino-clang-cache"
-mkdir -p "$TMPDIR" "$CLANG_MODULE_CACHE_PATH" /tmp/lumino-spm-cache
+CACHE_DIR="$PROJECT_DIR/.build/bundle-cache"
+export TMPDIR="$CACHE_DIR/tmp"
+export CLANG_MODULE_CACHE_PATH="$CACHE_DIR/clang"
+mkdir -p "$TMPDIR" "$CLANG_MODULE_CACHE_PATH" "$CACHE_DIR/swiftpm"
 
 echo "==> 1. Generating Lumino macOS App Icon..."
 swift "$PROJECT_DIR/Scripts/generate_icon.swift" "$PROJECT_DIR/Resources/AppIcon.icns"
@@ -91,7 +96,7 @@ export LUMINO_INCLUDE_DIR="$LUMINO_MPV_DIR/include"
 export LUMINO_LINK_DIR="$PROJECT_DIR/.build/mpv-link"
 mkdir -p "$LUMINO_LINK_DIR"
 ln -sfn "$LUMINO_MPV_DIR/libmpv.2.dylib" "$LUMINO_LINK_DIR/libmpv.dylib"
-swift build -c release --cache-path /tmp/lumino-spm-cache --disable-sandbox
+swift build -c release --cache-path "$CACHE_DIR/swiftpm" --disable-sandbox
 
 BIN_PATH="$PROJECT_DIR/.build/release/Lumino"
 if [[ ! -f "$BIN_PATH" ]]; then
@@ -137,9 +142,9 @@ cat > "$STAGING_APP/Contents/Info.plist" << 'EOF'
     <key>CFBundleIdentifier</key>
     <string>com.lumino.mac</string>
     <key>CFBundleVersion</key>
-    <string>16</string>
+    <string>17</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.5.1</string>
+    <string>1.6.0</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleExecutable</key>
@@ -214,7 +219,7 @@ if [[ "$STANDALONE" == true ]]; then
 fi
 
 echo "==> Signing Lumino.app bundle (identity: ${CODESIGN_ID})..."
-codesign "${SIGN_ARGS[@]}" --deep "$STAGING_APP"
+codesign "${SIGN_ARGS[@]}" "$STAGING_APP"
 codesign --verify --deep --strict "$STAGING_APP"
 
 # Atomic exchange leaves the old, validated bundle at the temporary path.

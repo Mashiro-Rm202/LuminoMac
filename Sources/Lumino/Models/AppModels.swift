@@ -247,6 +247,20 @@ struct EmbyServer: Identifiable, Codable, Hashable {
         addedAt = c.decodeLossy(Date.self, forKey: .addedAt, default: Date())
     }
 
+    func editingWithoutPassword(base: String, login: String, name: String,
+                                backups: [String], allowSelfSigned: Bool) -> EmbyServer? {
+        let normalized = Self.normalizeURL(base)
+        guard normalized == Self.normalizeURL(baseURL), login == username else { return nil }
+        var updated = self
+        let label = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !label.isEmpty { updated.name = label }
+        updated.baseURL = normalized
+        updated.backupURLs = backups.map(Self.normalizeURL).filter { !$0.isEmpty && $0 != normalized }
+        updated.activeURLIndex = updated.allURLs.firstIndex(of: activeURL) ?? 0
+        updated.allowInsecureTLS = allowSelfSigned
+        return updated
+    }
+
     func hasSameHistoryOwner(as other: EmbyServer) -> Bool {
         guard !userId.isEmpty, userId == other.userId else { return false }
         if !serverId.isEmpty && !other.serverId.isEmpty { return serverId == other.serverId }
@@ -728,6 +742,7 @@ struct PlaybackRequest: Identifiable, Equatable {
     let isLocal: Bool
     let isLive: Bool
     let localFilePath: String?
+    let localPlaylist: [URL]
     let sourceURLString: String?
     let qualityPreference: StreamQualityPreference
     let resolverMode: StreamResolverMode
@@ -737,6 +752,7 @@ struct PlaybackRequest: Identifiable, Equatable {
     let embyItem: EmbyMediaItem?
     let mediaSourceId: String?
     let isTranscoding: Bool
+    let playbackSession: EmbyPlaybackSession
     let externalSubtitles: [ExternalSubtitleTrack]
     let playlist: [EmbyMediaItem]
     let currentIndex: Int
@@ -758,6 +774,7 @@ struct PlaybackRequest: Identifiable, Equatable {
         isLocal: Bool,
         isLive: Bool = false,
         localFilePath: String?,
+        localPlaylist: [URL] = [],
         sourceURLString: String? = nil,
         qualityPreference: StreamQualityPreference = .best,
         resolverMode: StreamResolverMode = .auto,
@@ -767,6 +784,7 @@ struct PlaybackRequest: Identifiable, Equatable {
         embyItem: EmbyMediaItem?,
         mediaSourceId: String?,
         isTranscoding: Bool = false,
+        playbackSession: EmbyPlaybackSession = .init(id: nil, method: .directStream),
         externalSubtitles: [ExternalSubtitleTrack],
         playlist: [EmbyMediaItem],
         currentIndex: Int
@@ -787,6 +805,7 @@ struct PlaybackRequest: Identifiable, Equatable {
         self.isLocal = isLocal
         self.isLive = isLive
         self.localFilePath = localFilePath
+        self.localPlaylist = localPlaylist
         self.sourceURLString = sourceURLString
         self.qualityPreference = qualityPreference
         self.resolverMode = resolverMode
@@ -796,6 +815,7 @@ struct PlaybackRequest: Identifiable, Equatable {
         self.embyItem = embyItem
         self.mediaSourceId = mediaSourceId
         self.isTranscoding = isTranscoding
+        self.playbackSession = playbackSession
         self.externalSubtitles = externalSubtitles
         self.playlist = playlist
         self.currentIndex = currentIndex
@@ -819,7 +839,7 @@ struct PlaybackRequest: Identifiable, Equatable {
 /// 3. Server-reported progress on `item` (preserves newer cross-device progress on fresh launch)
 /// 4. Local watch history fallback when the server reported no progress
 enum LuminoVersion {
-    static let fallback = "1.5.1"
+    static let fallback = "1.6.0"
     static var current: String {
         (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)
             .flatMap { $0.isEmpty ? nil : $0 } ?? fallback
@@ -949,6 +969,7 @@ struct AppPreferences: Codable, Equatable {
     var defaultSpeed: Double = 1.0
     var prefetchNextEpisode = false
     var speedShortcuts = false
+    var rememberSpeed = true
     var previousSpeed = 1.5
 
     mutating func selectSpeed(_ value: Double) {
@@ -981,6 +1002,7 @@ struct AppPreferences: Codable, Equatable {
         defaultVolume = c.decodeLossy(Double.self, forKey: .defaultVolume, default: 100)
         defaultSpeed = c.decodeLossy(Double.self, forKey: .defaultSpeed, default: 1.0)
         prefetchNextEpisode = c.decodeLossy(Bool.self, forKey: .prefetchNextEpisode, default: false)
+        rememberSpeed = c.decodeLossy(Bool.self, forKey: .rememberSpeed, default: true)
         speedShortcuts = c.decodeLossy(Bool.self, forKey: .speedShortcuts, default: false)
         previousSpeed = c.decodeLossy(Double.self, forKey: .previousSpeed, default: 1.5)
         if !(0.25...4).contains(previousSpeed) || previousSpeed == 1 { previousSpeed = 1.5 }

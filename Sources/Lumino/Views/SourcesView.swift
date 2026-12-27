@@ -7,6 +7,7 @@ struct SourcesView: View {
 
     @State private var showAddSheet = false
     @State private var editingServer: EmbyServer?
+    @State private var removal: EmbyServer?
     @State private var latencyMap: [String: String] = [:]
 
     var body: some View {
@@ -23,10 +24,10 @@ struct SourcesView: View {
                 Spacer()
                 Button {
                     let panel = NSOpenPanel()
-                    panel.allowsMultipleSelection = false
+                    panel.allowsMultipleSelection = true
                     panel.canChooseDirectories = false
-                    if panel.runModal() == .OK, let url = panel.url {
-                        store.playLocalFile(url)
+                    if panel.runModal() == .OK {
+                        store.playLocalFiles(panel.urls)
                     }
                 } label: {
                     HStack(spacing: 6) {
@@ -84,6 +85,16 @@ struct SourcesView: View {
                 }
                 .padding(26)
             }
+        }
+        .alert("移除媒体服务器？", isPresented: Binding(get: { removal != nil },
+            set: { if !$0 { removal = nil } }), presenting: removal) { server in
+            Button("取消", role: .cancel) {}
+            Button("移除", role: .destructive) {
+                store.removeServer(server.id)
+                store.showToast("已移除服务器：\(server.name)")
+            }
+        } message: { server in
+            Text("将移除「\(server.name)」的本地连接和登录凭证，保留观看历史。")
         }
         .sheet(isPresented: $showAddSheet) {
             EmbyServerFormSheet(existing: editingServer) { saved in
@@ -150,8 +161,7 @@ struct SourcesView: View {
                     .buttonStyle(LuminoGlassButtonStyle(compact: true))
 
                     Button {
-                        store.removeServer(server.id)
-                        store.showToast("已移除服务器：\(server.name)")
+                        removal = server
                     } label: {
                         Image(systemName: "trash")
                             .foregroundStyle(palette.danger)
@@ -162,7 +172,7 @@ struct SourcesView: View {
             }
 
             // Routes / Backup lines section
-            if server.allURLs.count > 1 || !latencyMap.isEmpty {
+            if server.allURLs.count > 1 || server.allURLs.contains(where: { latencyMap[$0] != nil }) {
                 Divider().overlay(palette.border)
                 VStack(alignment: .leading, spacing: 8) {
                     Text("可用线路（点击一键切换）")
@@ -170,7 +180,7 @@ struct SourcesView: View {
                         .foregroundStyle(palette.secondaryText)
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 10)], spacing: 10) {
                         ForEach(Array(server.allURLs.enumerated()), id: \.offset) { idx, lineURL in
-                            let selected = idx == server.activeURLIndex
+                            let selected = lineURL == server.activeURL
                             Button {
                                 store.switchServerLine(serverId: server.id, urlIndex: idx)
                             } label: {
@@ -231,6 +241,7 @@ struct EmbyServerFormSheet: View {
     @State private var backupURLsText: String = ""
     @State private var username: String = ""
     @State private var password: String = ""
+    @State private var confirmPasswordlessLogin = false
     @State private var allowInsecureTLS: Bool = false
     @State private var loginTask: Task<Void, Never>?
     @State private var isTesting: Bool = false
@@ -254,7 +265,7 @@ struct EmbyServerFormSheet: View {
                 formField("用户名", placeholder: "输入 Emby 用户名", text: $username)
 
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(existing == nil ? "密码" : "密码（留空则保留当前登录凭证）")
+                    Text(existing == nil ? "密码" : "密码（地址与用户名不变时，留空保留登录）")
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(palette.secondaryText)
                     SecureField("输入密码（无密码可留空）", text: $password)
@@ -262,7 +273,7 @@ struct EmbyServerFormSheet: View {
                 }
 
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("备用线路域名（选填，每行一个）")
+                    Text("备用线路（每行一个），仅填可信地址，切换时会使用当前账号令牌")
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(palette.secondaryText)
                     TextEditor(text: $backupURLsText)
@@ -273,13 +284,17 @@ struct EmbyServerFormSheet: View {
                         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.border, lineWidth: 1))
                 }
 
-                Toggle("允许自签名 HTTPS 证书（内网 NAS 推荐开启）", isOn: $allowInsecureTLS)
+                Toggle("允许自签名 HTTPS 证书（仅限可信内网）", isOn: $allowInsecureTLS)
                     .font(.system(size: 13))
                     .toggleStyle(.checkbox)
             }
 
             .disabled(isTesting)
 
+            if let existing, password.isEmpty,
+               EmbyServer.normalizeURL(baseURL) != EmbyServer.normalizeURL(existing.baseURL) || username != existing.username {
+                Toggle("新地址或账号无需密码，使用空密码重新登录", isOn: $confirmPasswordlessLogin)
+            }
             if let errorMessage {
                 Text(errorMessage)
                     .font(.system(size: 12.5))
@@ -340,20 +355,17 @@ struct EmbyServerFormSheet: View {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
 
-        // If editing without re-entering password and URL/username unchanged, preserve token
-        let normalizedInputURL = EmbyServer.normalizeURL(baseURL)
-        let normalizedExistingURL = existing.map { EmbyServer.normalizeURL($0.baseURL) }
-        if let existing, password.isEmpty,
-           normalizedInputURL == normalizedExistingURL,
-           username == existing.username {
-            var updated = existing
-            updated.name = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? existing.name : name
-            updated.baseURL = normalizedInputURL
-            updated.backupURLs = backups.map { EmbyServer.normalizeURL($0) }.filter { $0 != normalizedInputURL }
-            updated.allowInsecureTLS = allowInsecureTLS
-            onSave(updated)
-            dismiss()
-            return
+        if let existing, password.isEmpty {
+            if let updated = existing.editingWithoutPassword(base: baseURL, login: username, name: name,
+                                                               backups: backups, allowSelfSigned: allowInsecureTLS) {
+                onSave(updated)
+                dismiss()
+                return
+            }
+            guard confirmPasswordlessLogin else {
+                errorMessage = "已修改地址或用户名，请重新输入密码。无密码账号可勾选下方选项。"
+                return
+            }
         }
 
         do {

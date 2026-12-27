@@ -24,7 +24,7 @@ struct HomeView: View {
                         // Continue Watching Row
                         if !store.resumeItems.isEmpty {
                             VStack(alignment: .leading, spacing: 14) {
-                                SectionHeaderBar(title: "继续观看", subtitle: "云端续播进度同步") {
+                                SectionHeaderBar(title: "继续观看", subtitle: "云端续播进度同步", actionTitle: "观看历史") {
                                     store.selectedTab = .history
                                 }
                                 ScrollView(.horizontal, showsIndicators: false) {
@@ -54,6 +54,7 @@ struct HomeView: View {
                                     title: "最新入库 · \(section.library.name)",
                                     actionTitle: "查看全部"
                                 ) {
+                                    store.selectedLibraryId = section.library.id
                                     store.selectedTab = .library
                                 }
                                 ScrollView(.horizontal, showsIndicators: false) {
@@ -325,10 +326,10 @@ struct HomeView: View {
 
                         Button {
                             let panel = NSOpenPanel()
-                            panel.allowsMultipleSelection = false
+                            panel.allowsMultipleSelection = true
                             panel.canChooseDirectories = false
-                            if panel.runModal() == .OK, let url = panel.url {
-                                store.playLocalFile(url)
+                            if panel.runModal() == .OK {
+                                store.playLocalFiles(panel.urls)
                             }
                         } label: {
                             HStack(spacing: 8) {

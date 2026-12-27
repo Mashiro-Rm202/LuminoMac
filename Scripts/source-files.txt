@@ -108,6 +108,7 @@ Sources/Lumino/Models/DanmakuModels.swift
 Sources/Lumino/Player/DanmakuOverlayView.swift
 Sources/Lumino/Player/MPVController.swift
 Sources/Lumino/Player/MPVVideoView.swift
+Sources/Lumino/Player/NowPlayingController.swift
 Sources/Lumino/Player/PlayerView.swift
 Sources/Lumino/Player/RangeStream.swift
 Sources/Lumino/Services/Anime4KManager.swift
@@ -118,6 +119,7 @@ Sources/Lumino/Services/ImageCache.swift
 Sources/Lumino/Services/PlaybackLogger.swift
 Sources/Lumino/Services/StreamResolver.swift
 Sources/Lumino/Store/AppStore.swift
+Sources/Lumino/Store/CredentialVault.swift
 Sources/Lumino/Theme/LuminoTheme.swift
 Sources/Lumino/Views/Components/MediaCards.swift
 Sources/Lumino/Views/DetailView.swift

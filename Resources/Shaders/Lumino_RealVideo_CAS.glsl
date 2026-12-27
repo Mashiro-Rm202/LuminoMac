@@ -33,6 +33,9 @@
 vec4 hook() {
     vec4 center = HOOKED_texOff(vec2(0.0, 0.0));
     vec3 e = center.rgb;
+    // Preserve extended-linear Display P3 headroom and out-of-gamut components.
+    // The SDR CAS weights below are only defined for a unit-range neighborhood.
+    if (any(greaterThan(e, vec3(1.0))) || any(lessThan(e, vec3(0.0)))) return center;
 
     // 5-tap cross neighborhood
     vec3 b = HOOKED_texOff(vec2( 0.0, -1.0)).rgb;
@@ -53,6 +56,7 @@ vec4 hook() {
 
     vec3 mxRGB = max(max(max(d, e), max(f, b)), h);
     vec3 mxRGB2 = max(mxRGB, max(max(a, c), max(g, i)));
+    if (any(greaterThan(mxRGB2, vec3(1.0))) || any(lessThan(mnRGB2, vec3(0.0)))) return center;
     mxRGB += mxRGB2;
 
     // Contrast-adaptive gain: attenuates near already-sharp edges to eliminate halos/ringing

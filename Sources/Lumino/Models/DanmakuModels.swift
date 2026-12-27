@@ -118,6 +118,12 @@ struct DanmakuSettings: Codable, Equatable {
     var customApiURL: String = "https://api.dandanplay.net"
     var appId: String = ""
     var appSecret: String = ""
+
+    var needsOfficialCredentials: Bool {
+        let address = customApiURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (address.isEmpty || URL(string: address)?.host?.lowercased() == "api.dandanplay.net")
+            && [appId, appSecret].contains { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
     var opacity: Double = 0.88
     var fontName: String = ""
     var fontWeight: DanmakuFontWeight = .semibold

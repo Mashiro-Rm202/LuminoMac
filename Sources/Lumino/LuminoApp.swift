@@ -2,7 +2,17 @@ import SwiftUI
 import AppKit
 
 final class LuminoAppDelegate: NSObject, NSApplicationDelegate {
-    weak var store: AppStore?
+    @MainActor weak var store: AppStore? {
+        didSet { drainOpenRequests() }
+    }
+    @MainActor private var pendingFiles: [URL] = []
+
+    @MainActor private func drainOpenRequests() {
+        guard let store, !pendingFiles.isEmpty else { return }
+        let files = pendingFiles
+        pendingFiles.removeAll()
+        store.playLocalFiles(files)
+    }
     private var waitingForReports = false
 
     @MainActor private func finishTermination(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -60,29 +70,30 @@ final class LuminoAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    func application(_ sender: NSApplication, openFile filename: String) -> Bool {
-        let url = URL(fileURLWithPath: filename)
-        Task { @MainActor in
-            store?.playLocalFile(url)
-        }
+    @MainActor func application(_ sender: NSApplication, openFile filename: String) -> Bool {
+        application(sender, open: [URL(fileURLWithPath: filename)])
         return true
     }
 
-    func application(_ application: NSApplication, open urls: [URL]) {
-        guard let first = urls.first else { return }
-        Task { @MainActor in
-            store?.playLocalFile(first)
-        }
+    @MainActor func application(_ application: NSApplication, open urls: [URL]) {
+        enqueueFiles(urls)
+    }
+
+    @MainActor func enqueueFiles(_ urls: [URL]) {
+        pendingFiles.append(contentsOf: urls.filter { $0.isFileURL })
+        DispatchQueue.main.async { [weak self] in self?.drainOpenRequests() }
     }
 }
 
+#if !LUMINO_CHECKS && !LUMINO_RENDER_CHECKS
 @main
+#endif
 struct LuminoApp: App {
     @NSApplicationDelegateAdaptor(LuminoAppDelegate.self) private var appDelegate
     @StateObject private var store = AppStore()
 
     var body: some Scene {
-        WindowGroup("Lumino") {
+        Window("Lumino", id: "main") {
             MainShellView()
                 .environmentObject(store)
                 .frame(minWidth: 1020, minHeight: 660)
@@ -97,10 +108,10 @@ struct LuminoApp: App {
             CommandGroup(replacing: .newItem) {
                 Button("打开本地视频...") {
                     let panel = NSOpenPanel()
-                    panel.allowsMultipleSelection = false
+                    panel.allowsMultipleSelection = true
                     panel.canChooseDirectories = false
-                    if panel.runModal() == .OK, let url = panel.url {
-                        store.playLocalFile(url)
+                    if panel.runModal() == .OK {
+                        store.playLocalFiles(panel.urls)
                     }
                 }
                 .keyboardShortcut("o", modifiers: .command)

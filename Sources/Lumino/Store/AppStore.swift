@@ -15,6 +15,7 @@ private enum StoreReadError: LocalizedError {
 
 struct PersistedStore: Codable {
     var schemaVersion: Int = 2
+    var credentialID: UUID?
     var servers: [EmbyServer] = []
     var activeServerId: UUID?
     var preferences: AppPreferences = AppPreferences()
@@ -40,7 +41,7 @@ struct PersistedStore: Codable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case schemaVersion, servers, activeServerId, preferences, history, localFavorites, recentSearches
+        case schemaVersion, credentialID, servers, activeServerId, preferences, history, localFavorites, recentSearches
     }
 
     init(
@@ -64,12 +65,17 @@ struct PersistedStore: Codable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         schemaVersion = c.contains(.schemaVersion) ? try c.decode(Int.self, forKey: .schemaVersion) : 1
-        guard (1...2).contains(schemaVersion) else { throw StoreReadError.unsupported }
+        guard (1...3).contains(schemaVersion) else { throw StoreReadError.unsupported }
         guard c.allKeys.contains(where: { $0 != .schemaVersion && $0 != .activeServerId }) else {
             throw StoreReadError.invalid
         }
 
-        if schemaVersion == 2 {
+        if schemaVersion == 3 {
+            credentialID = try c.decode(UUID.self, forKey: .credentialID)
+        } else if c.contains(.credentialID) {
+            throw CredentialError.mismatch
+        }
+        if schemaVersion >= 2 {
             let required: Set<CodingKeys> = [.servers, .preferences, .history, .localFavorites, .recentSearches]
             missingSections = required.subtracting(c.allKeys)
         }
@@ -92,6 +98,7 @@ struct PersistedStore: Codable {
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(schemaVersion, forKey: .schemaVersion)
+        try c.encodeIfPresent(credentialID, forKey: .credentialID)
         try c.encode(servers, forKey: .servers)
         try c.encodeIfPresent(activeServerId, forKey: .activeServerId)
         try c.encode(preferences, forKey: .preferences)
@@ -109,7 +116,14 @@ private final class StoreDiskWriter: @unchecked Sendable {
     private var pendingSnapshot: PersistedStore?
     private var isSaveScheduled = false
 
-    init(storeURL: URL, backupStoreURL: URL) {
+    private let vault: CredentialVault
+
+    func hydrate(_ snapshot: inout PersistedStore) throws {
+        try saveQueue.sync { try vault.hydrate(&snapshot) }
+    }
+
+    init(storeURL: URL, backupStoreURL: URL, credentials: CredentialStorage) {
+        vault = CredentialVault(credentials)
         self.storeURL = storeURL
         self.backupStoreURL = backupStoreURL
     }
@@ -137,10 +151,12 @@ private final class StoreDiskWriter: @unchecked Sendable {
     }
 
     private func persist(_ snapshot: PersistedStore) throws {
-        let data = try JSONEncoder().encode(snapshot)
+        let disk = try vault.prepare(snapshot)
+        let data = try JSONEncoder().encode(disk)
         try Self.writeRestrictedData(data, to: storeURL)
         do {
             try Self.writeRestrictedData(data, to: backupStoreURL)
+            vault.didSaveBoth(disk, directory: storeURL.deletingLastPathComponent())
         } catch {
             throw NSError(domain: "Lumino.Store", code: 2, userInfo: [
                 NSLocalizedDescriptionKey: "主配置已写入，更新备份失败：\(error.localizedDescription)"
@@ -184,12 +200,19 @@ final class AppStore: ObservableObject {
     @Published var selectedTab: SidebarTab = .home
     @Published var servers: [EmbyServer] = []
     @Published var activeServerId: UUID?
-    @Published var preferences: AppPreferences = AppPreferences()
+    @Published var preferences: AppPreferences = AppPreferences() {
+        didSet {
+            if oldValue.embyUseSystemProxy != preferences.embyUseSystemProxy {
+                EmbyTransport.shared.configure(proxy: preferences.embyUseSystemProxy)
+            }
+        }
+    }
     @Published var history: [WatchHistoryEntry] = []
     @Published var localFavorites: [WatchHistoryEntry] = []
     @Published var recentSearches: [String] = []
 
     // Store persistence health & recovery guard (P0-02 / P0-03)
+    @Published private(set) var protectsCredentials = false
     @Published var isStoreWriteBlocked: Bool = false
     @Published var storeRecoveryMessage: String?
 
@@ -210,6 +233,11 @@ final class AppStore: ObservableObject {
     @Published var latestByLibrary: [(library: EmbyLibraryViewItem, items: [EmbyMediaItem])] = []
     @Published var heroItems: [EmbyMediaItem] = []
     @Published var favoriteItems: [EmbyMediaItem] = []
+    @Published var selectedLibraryId: String?
+    @Published private(set) var hasMoreFavorites = false
+    @Published private(set) var loadingFavorites = false
+    @Published private(set) var favoritesError: String?
+    private var favoriteOffset = 0
     @Published var isLoadingHome: Bool = false
     @Published var homeError: String?
 
@@ -263,7 +291,7 @@ final class AppStore: ObservableObject {
         return servers.first
     }
 
-    init(storageDirectory: URL? = nil, client: EmbyClient = .shared) {
+    init(storageDirectory: URL? = nil, client: EmbyClient = .shared, credentials: CredentialStorage = LoginKeychain()) {
         self.client = client
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSTemporaryDirectory())
@@ -271,7 +299,7 @@ final class AppStore: ObservableObject {
         storeFolderURL = folder
         storeURL = folder.appendingPathComponent("store.json")
         backupStoreURL = folder.appendingPathComponent("store.backup.json")
-        diskWriter = StoreDiskWriter(storeURL: storeURL, backupStoreURL: backupStoreURL)
+        diskWriter = StoreDiskWriter(storeURL: storeURL, backupStoreURL: backupStoreURL, credentials: credentials)
         loadFromDisk()
     }
 
@@ -294,6 +322,7 @@ final class AppStore: ObservableObject {
             let diagnostics = StoreDecodingDiagnostics()
             if let key = StoreDecodingDiagnostics.key { decoder.userInfo[key] = diagnostics }
             var decoded = try decoder.decode(PersistedStore.self, from: data)
+            try diskWriter.hydrate(&decoded)
             decoded.droppedCorruptItemCount += diagnostics.recoveredFields
             return decoded
         } catch CocoaError.fileReadNoSuchFile {
@@ -325,6 +354,8 @@ final class AppStore: ObservableObject {
             let backup: PersistedStore?
             do {
                 backup = try readStore(backupStoreURL)
+            } catch let error as CredentialError {
+                throw error
             } catch StoreReadError.unsupported {
                 throw StoreReadError.unsupported
             } catch {
@@ -370,6 +401,7 @@ final class AppStore: ObservableObject {
     }
 
     private func applyDecodedStore(_ decoded: PersistedStore) {
+        protectsCredentials = decoded.schemaVersion == 3
         self.servers = decoded.servers
         self.activeServerId = decoded.activeServerId ?? decoded.servers.first?.id
         self.preferences = decoded.preferences
@@ -416,8 +448,23 @@ final class AppStore: ObservableObject {
     }
 
     private var currentSnapshot: PersistedStore {
-        PersistedStore(servers: servers, activeServerId: activeServerId, preferences: preferences,
+        PersistedStore(schemaVersion: protectsCredentials ? 3 : 2, servers: servers, activeServerId: activeServerId, preferences: preferences,
                        history: history, localFavorites: localFavorites, recentSearches: recentSearches)
+    }
+
+    func setCredentialProtection(_ enabled: Bool) {
+        guard !isStoreWriteBlocked, enabled != protectsCredentials else { return }
+        protectsCredentials = enabled
+        do {
+            try diskWriter.flushSync(currentSnapshot)
+            showToast(enabled ? "凭证已保存至登录钥匙串" : "已恢复兼容格式")
+        } catch {
+            // A failed backup write may follow a successful primary replacement.
+            // Keep both files intact until the user resolves the error.
+            protectsCredentials = !enabled
+            isStoreWriteBlocked = true
+            storeRecoveryMessage = "凭证保存未完成，已暂停写入。\(error.localizedDescription)"
+        }
     }
 
     func saveToDisk(immediate: Bool = false) {
@@ -505,6 +552,11 @@ final class AppStore: ObservableObject {
         latestByLibrary = []
         heroItems = []
         favoriteItems = []
+        favoriteOffset = 0
+        hasMoreFavorites = false
+        loadingFavorites = false
+        favoritesError = nil
+        selectedLibraryId = nil
         homeError = nil
     }
 
@@ -577,10 +629,6 @@ final class AppStore: ObservableObject {
         do {
             async let viewsTask = client.fetchLibraries(server: server)
             async let resumeTask = client.fetchResumeItems(server: server, limit: 16)
-            favoritesRefreshVersion &+= 1
-            let favoriteVersion = favoritesRefreshVersion
-            async let favTask = client.fetchFavorites(server: server, limit: 80)
-
             let views = try await viewsTask
             guard isStillCurrent() else { return }
 
@@ -624,27 +672,33 @@ final class AppStore: ObservableObject {
                 if heroes.count == 8 { break }
             }
             heroItems = heroes.isEmpty ? Array(resumeItems.prefix(5)) : heroes
-            let favs = try? await favTask
-            guard isStillCurrent() else { return }
-            if favoritesRefreshVersion == favoriteVersion, let favs { favoriteItems = favs }
         } catch {
             guard isStillCurrent(), !(error is CancellationError) else { return }
             homeError = error.localizedDescription
         }
     }
 
-    func refreshFavorites() async {
-        favoritesRefreshVersion += 1
+    func refreshFavorites(more: Bool = false) async {
+        guard let server = activeServer, !more || (hasMoreFavorites && !loadingFavorites) else { return }
+        favoritesRefreshVersion &+= 1
         let version = favoritesRefreshVersion
-        guard let server = activeServer else { return }
-        let expectedId = server.id
-        let expectedURL = server.activeURL
-
-        if let favs = try? await client.fetchFavorites(server: server, limit: 80) {
-            guard version == favoritesRefreshVersion,
-                  activeServer?.id == expectedId,
-                  activeServer?.activeURL == expectedURL else { return }
-            self.favoriteItems = favs
+        let start = more ? favoriteOffset : 0
+        favoritesError = nil
+        loadingFavorites = true
+        defer { if version == favoritesRefreshVersion { loadingFavorites = false } }
+        do {
+            let page = try await client.fetchFavorites(server: server, start: start)
+            guard !Task.isCancelled, version == favoritesRefreshVersion, activeServer?.id == server.id,
+                  activeServer?.activeURL == server.activeURL else { return }
+            var seen = Set(more ? favoriteItems.map(\.id) : [])
+            let fresh = page.items.filter { seen.insert($0.id).inserted }
+            favoriteItems = more ? favoriteItems + fresh : fresh
+            favoriteOffset = page.nextOffset
+            hasMoreFavorites = page.hasMore && page.nextOffset > start && !fresh.isEmpty
+        } catch {
+            if version == favoritesRefreshVersion && !Task.isCancelled {
+                favoritesError = "收藏加载失败，请重试"
+            }
         }
     }
 
@@ -687,9 +741,25 @@ final class AppStore: ObservableObject {
         }
     }
 
-    func playLocalFile(_ url: URL) {
+    func playLocalFile(_ url: URL) { playLocalFiles([url]) }
+
+    func playLocalFiles(_ urls: [URL]) {
+        var seen = Set<URL>()
+        let files = urls.filter { $0.isFileURL && seen.insert($0.standardizedFileURL).inserted }
+        guard let request = localRequest(files, at: 0) else { return }
         cancelPlaybackLaunch()
+        activePlayback = request
+    }
+
+    func localRequest(_ files: [URL], at index: Int) -> PlaybackRequest? {
+        guard files.indices.contains(index) else { return nil }
+        let url = files[index]
         let path = url.path
+        guard url.isFileURL, FileManager.default.isReadableFile(atPath: path),
+              (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
+            showToast("视频不存在或无法读取，请检查文件位置和权限")
+            return nil
+        }
         let title = url.deletingPathExtension().lastPathComponent
         let parsed = DanmakuService.extractSeasonAndEpisode(from: title)
         let historyId = "local:\(path)"
@@ -701,7 +771,7 @@ final class AppStore: ObservableObject {
             startPos = 0
         }
 
-        activePlayback = PlaybackRequest(
+        return PlaybackRequest(
             title: title,
             seriesTitle: nil,
             seasonNumber: parsed.season,
@@ -713,12 +783,13 @@ final class AppStore: ObservableObject {
             durationHint: existing?.durationSeconds ?? 0,
             isLocal: true,
             localFilePath: path,
+            localPlaylist: files,
             server: nil,
             embyItem: nil,
             mediaSourceId: nil,
             externalSubtitles: [],
             playlist: [],
-            currentIndex: 0
+            currentIndex: index
         )
     }
 
@@ -882,6 +953,7 @@ final class AppStore: ObservableObject {
                 embyItem: playable,
                 mediaSourceId: playbackInfo.mediaSourceId,
                 isTranscoding: playbackInfo.isTranscoding,
+                playbackSession: playbackInfo.playbackSession,
                 externalSubtitles: playbackInfo.externalSubtitles,
                 playlist: activePlaylist,
                 currentIndex: idx

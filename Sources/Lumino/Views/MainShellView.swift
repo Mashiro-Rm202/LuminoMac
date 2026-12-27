@@ -439,31 +439,29 @@ struct MainShellView: View {
 
     private func openLocalVideoPicker() {
         let panel = NSOpenPanel()
-        panel.allowsMultipleSelection = false
+        panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
         panel.title = "选择要播放的视频文件"
         panel.allowedContentTypes = [.movie, .video, .mpeg4Movie, .quickTimeMovie, .avi, .data]
-        if panel.runModal() == .OK, let url = panel.url {
-            store.playLocalFile(url)
+        if panel.runModal() == .OK {
+            store.playLocalFiles(panel.urls)
         }
     }
 
     private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
-        guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) else {
-            return false
-        }
-        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-            var resolvedURL: URL?
-            if let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) {
-                resolvedURL = url
-            } else if let url = item as? URL {
-                resolvedURL = url
-            }
-            if let url = resolvedURL {
-                Task { @MainActor in
-                    store.playLocalFile(url)
+        let files = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
+        guard !files.isEmpty else { return false }
+        Task { @MainActor in
+            var urls: [URL] = []
+            for provider in files {
+                let item = try? await provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil)
+                if let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) {
+                    urls.append(url)
+                } else if let url = item as? URL {
+                    urls.append(url)
                 }
             }
+            store.playLocalFiles(urls)
         }
         return true
     }

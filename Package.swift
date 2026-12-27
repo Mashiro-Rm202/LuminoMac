@@ -36,6 +36,8 @@ let package = Package(
                 ]),
                 .linkedLibrary("mpv"),
                 .linkedFramework("AppKit"),
+                .linkedFramework("MediaPlayer"),
+                .linkedFramework("Security"),
                 .linkedFramework("SwiftUI"),
                 .linkedFramework("Metal"),
                 .linkedFramework("QuartzCore"),

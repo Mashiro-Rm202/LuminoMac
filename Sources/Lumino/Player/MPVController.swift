@@ -186,7 +186,7 @@ private final class MPVQueueResources {
     var requestedSubtitleWasManual: Bool = false
     var subtitleTasks: [Task<Void, Never>] = []
 
-    var lastAppliedShaderHeight: Int = 0
+    var lastAppliedShaderSize: CGSize = .zero
     var currentAnime4KMode: Anime4KMode = .off
     var autoSelectSubtitle: Bool = true
     var preferredSubtitleLang: SubtitleLanguagePreference = .simplifiedChinese
@@ -550,6 +550,7 @@ final class MPVController: ObservableObject {
         mpv_observe_property(handle, 22, "video-params/gamma", MPV_FORMAT_STRING)
         mpv_observe_property(handle, 23, "video-params/colormatrix", MPV_FORMAT_STRING)
         mpv_observe_property(handle, 24, "seekable", MPV_FORMAT_FLAG)
+        mpv_observe_property(handle, 25, "seeking", MPV_FORMAT_FLAG)
 
         // Retain wakeup callback box until mpv_terminate_destroy finishes (prevents UAF on exit)
         let wakeupBox = SafeCallbackBox()
@@ -663,7 +664,7 @@ final class MPVController: ObservableObject {
             self.resources.cleanupTempSubtitles()
             self.resources.pendingExternalSubtitles = externalSubtitles
             self.resources.pendingExternalSubsSessionId = sessionId
-            self.resources.lastAppliedShaderHeight = 0
+            self.resources.lastAppliedShaderSize = .zero
             self.resources.currentAnime4KMode = anime4KMode
             self.resources.autoSelectSubtitle = autoSelectSubtitle
             self.resources.preferredSubtitleLang = preferredSubtitleLanguage
@@ -710,7 +711,7 @@ final class MPVController: ObservableObject {
 
             // Reset scalers and color pipeline before loading so an SDR video after HDR returns cleanly to SDR
             self.applyDefaultScalerInternal()
-            self.setProperty("glsl-shaders", "")
+            self.setStringArrayProperty("glsl-shaders", [])
             self.resetColorPipelineToAutoInternal()
 
             var target = url.isFileURL ? url.path : url.absoluteString
@@ -947,12 +948,10 @@ final class MPVController: ObservableObject {
     }
 
     func toggleMute() {
+        let next = !isMuted
+        isMuted = next
         mpvQueue.async { [weak self] in
-            guard let self, let mpv = self.resources.mpv, !self.checkShuttingDown() else { return }
-            var flag: CInt = 0
-            mpv_get_property(mpv, "mute", MPV_FORMAT_FLAG, &flag)
-            var next: CInt = flag == 0 ? 1 : 0
-            mpv_set_property(mpv, "mute", MPV_FORMAT_FLAG, &next)
+            self?.setProperty("mute", next)
         }
     }
 
@@ -1094,17 +1093,7 @@ final class MPVController: ObservableObject {
         mpvQueue.async { [weak self] in
             guard let self else { return }
             self.resources.currentAnime4KMode = mode
-            let detectedHeight: Int
-            if self.resources.lastAppliedShaderHeight > 0 {
-                detectedHeight = self.resources.lastAppliedShaderHeight
-            } else if self.resources.cachedStats.videoHeight > 0 {
-                detectedHeight = self.resources.cachedStats.videoHeight
-            } else if let liveH = self.getInt64("video-params/h"), liveH > 0 {
-                detectedHeight = Int(liveH)
-            } else {
-                detectedHeight = 1080
-            }
-            self.applyAnime4KInternal(mode: mode, videoHeight: detectedHeight)
+            self.applyAnime4KInternal(mode: mode)
         }
     }
 
@@ -1324,7 +1313,12 @@ final class MPVController: ObservableObject {
         }
     }
 
-    private func applyAnime4KInternal(mode: Anime4KMode, videoHeight: Int) {
+    private func applyAnime4KInternal(mode: Anime4KMode, sizeChanged: Bool = false) {
+        let width = Int(getInt64("video-params/w") ?? 0)
+        let height = Int(getInt64("video-params/h") ?? 0)
+        let size = CGSize(width: width, height: height)
+        if sizeChanged && (size == resources.lastAppliedShaderSize || height <= 0) { return }
+        resources.lastAppliedShaderSize = size
         if mode == .realVideo {
             // Live-action clarity profile: high-precision Jinc/EWA Lanczos + crisp chroma + light deband
             setProperty("scale", "ewa_lanczos")
@@ -1340,12 +1334,8 @@ final class MPVController: ObservableObject {
             applyDefaultScalerInternal()
         }
 
-        let paths = Anime4KManager.shaderChain(mode: mode, videoHeight: videoHeight)
-        if paths.isEmpty {
-            setProperty("glsl-shaders", "")
-        } else {
-            setProperty("glsl-shaders", paths.joined(separator: ":"))
-        }
+        let paths = Anime4KManager.shaderChain(mode: mode, videoWidth: width, videoHeight: height)
+        setStringArrayProperty("glsl-shaders", paths)
     }
 
     private func setOption(_ handle: OpaquePointer, _ name: String, _ value: String) {
@@ -1499,10 +1489,9 @@ final class MPVController: ObservableObject {
                 publishStatsIfNeeded(force: true, sessionId: sessionId)
             }
             applyColorPipelineIfNeeded(sessionId: sessionId)
-            // Property observers coalesce equal consecutive heights across replacements.
-            if let h = getInt64("video-params/h"), h > 0, resources.currentAnime4KMode != .off {
-                resources.lastAppliedShaderHeight = Int(h)
-                applyAnime4KInternal(mode: resources.currentAnime4KMode, videoHeight: Int(h))
+            // Width and height notifications may be coalesced during replacement.
+            if resources.currentAnime4KMode != .off {
+                applyAnime4KInternal(mode: resources.currentAnime4KMode)
             }
 
         case MPV_EVENT_COMMAND_REPLY:
@@ -1807,6 +1796,7 @@ final class MPVController: ObservableObject {
         onEOFReached?(sid)
     }
 
+    private static let directSubtitleSession = EmbyTransport.directSession(subtitleSession)
     private static let subtitleSession: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.httpCookieStorage = nil
@@ -1828,10 +1818,11 @@ final class MPVController: ObservableObject {
             req.allHTTPHeaderFields = sub.headers
             let policy = OriginPolicy(sub.url, allowSelfSigned: sub.allowSelfSigned, allowsPublicRedirect: true)
             do {
-                let (file, response) = try await Self.subtitleSession.download(for: req, delegate: policy)
-                defer { try? FileManager.default.removeItem(at: file) }
-                guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-                      (try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0) > 0 else {
+                let session = sub.isEmby
+                    ? EmbyTransport.shared.session(for: sub.url, system: Self.subtitleSession, direct: Self.directSubtitleSession)
+                    : Self.subtitleSession
+                let (data, response) = try await LimitedTransfer(policy, limit: 32 * 1024 * 1024).fetch(req, in: session)
+                guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode), !data.isEmpty else {
                     throw URLError(.badServerResponse)
                 }
                 guard !Task.isCancelled, let self else { return }
@@ -1854,7 +1845,7 @@ final class MPVController: ObservableObject {
                 }
                 let target = FileManager.default.temporaryDirectory
                     .appendingPathComponent("lumino-\(UUID().uuidString).\(suffix)")
-                try FileManager.default.moveItem(at: file, to: target)
+                try data.write(to: target, options: .withoutOverwriting)
                 self.submitSubtitle(sub, id: id, file: target, sessionId: sessionId)
             } catch {
                 // Subtitle failures should not interrupt video playback.
@@ -1974,6 +1965,13 @@ final class MPVController: ObservableObject {
     private func handlePropertyChange(_ prop: mpv_event_property, sessionId: UInt64) {
         let name = String(cString: prop.name)
         switch name {
+        case "seeking":
+            // A paused seek may have no more time-pos events after the cache recovers.
+            // Recheck only after the latest command and decoder restart agree.
+            if resources.restartSeen, resources.pendingSeek != nil, resources.seekAccepted,
+               prop.format == MPV_FORMAT_FLAG, prop.data?.assumingMemoryBound(to: CInt.self).pointee == 0 {
+                confirmRestart(sessionId)
+            }
         case "time-pos":
             if resources.restartSeen { confirmRestart(sessionId) }
             guard resources.startedPlayback, resources.pendingSeek == nil, resources.sessionHasLoadedFile, !resources.isTransitioningSession, isLatestSession(sessionId) else { return }
@@ -2129,17 +2127,16 @@ final class MPVController: ObservableObject {
         case "video-params/w":
             if prop.format == MPV_FORMAT_INT64, let ptr = prop.data?.assumingMemoryBound(to: Int64.self) {
                 resources.cachedStats.videoWidth = Int(ptr.pointee)
+                if resources.sessionHasLoadedFile, resources.currentAnime4KMode != .off {
+                    applyAnime4KInternal(mode: resources.currentAnime4KMode, sizeChanged: true)
+                }
                 publishStatsIfNeeded(force: true, sessionId: sessionId)
             }
         case "video-params/h":
             if prop.format == MPV_FORMAT_INT64, let ptr = prop.data?.assumingMemoryBound(to: Int64.self) {
                 let h = Int(ptr.pointee)
-                if h > 0 && h != resources.lastAppliedShaderHeight {
-                    resources.lastAppliedShaderHeight = h
-                    let mode = resources.currentAnime4KMode
-                    if mode != .off {
-                        applyAnime4KInternal(mode: mode, videoHeight: h)
-                    }
+                if resources.sessionHasLoadedFile, resources.currentAnime4KMode != .off {
+                    applyAnime4KInternal(mode: resources.currentAnime4KMode, sizeChanged: true)
                 }
                 resources.cachedStats.videoHeight = h
                 if resources.cachedStats.videoOutput.isEmpty, let vo = getString("current-vo"), !vo.isEmpty {

@@ -4,6 +4,8 @@ struct HistoryView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.luminoPalette) private var palette
 
+    @State private var confirmClear = false
+
     var body: some View {
         VStack(spacing: 0) {
             HStack {
@@ -18,8 +20,7 @@ struct HistoryView: View {
                 Spacer()
                 if !store.history.isEmpty {
                     Button {
-                        store.clearHistory()
-                        store.showToast("已清空本地观看记录")
+                        confirmClear = true
                     } label: {
                         HStack(spacing: 5) {
                             Image(systemName: "trash")
@@ -59,6 +60,15 @@ struct HistoryView: View {
                     .padding(26)
                 }
             }
+        }
+        .alert("清空全部观看记录？", isPresented: $confirmClear) {
+            Button("取消", role: .cancel) {}
+            Button("清空记录", role: .destructive) {
+                store.clearHistory()
+                store.showToast("已清空本地观看记录")
+            }
+        } message: {
+            Text("将删除这台 Mac 上的 \(store.history.count) 条记录，包含所有账号和本地视频的进度。云端记录不受影响。")
         }
     }
 
