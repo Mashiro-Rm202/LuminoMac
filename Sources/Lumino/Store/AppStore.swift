@@ -2,10 +2,11 @@ import Foundation
 import SwiftUI
 
 private enum StoreReadError: LocalizedError {
-    case unsupported, invalid, partialBackup, incomplete
+    case unsupported, newerBackup, invalid, partialBackup, incomplete
     var errorDescription: String? {
         switch self {
         case .unsupported: return "配置版本不受支持，请使用对应版本的 Lumino 打开"
+        case .newerBackup: return "备份使用了更高版本的配置格式，请检查主文件与备份，避免覆盖受保护的凭证。"
         case .invalid: return "配置中没有可识别的数据"
         case .incomplete: return "配置缺少完整数据区，未找到可安全补齐的备份。请先保留并检查原文件。"
         case .partialBackup: return "备份中有损坏条目"
@@ -322,9 +323,6 @@ final class AppStore: ObservableObject {
             let diagnostics = StoreDecodingDiagnostics()
             if let key = StoreDecodingDiagnostics.key { decoder.userInfo[key] = diagnostics }
             var decoded = try decoder.decode(PersistedStore.self, from: data)
-            // Validate protected credentials only after all required sections are
-            // present. A partial primary must never be applied before validation.
-            if decoded.missingSections.isEmpty { try diskWriter.hydrate(&decoded) }
             decoded.droppedCorruptItemCount += diagnostics.recoveredFields
             return decoded
         } catch CocoaError.fileReadNoSuchFile {
@@ -352,54 +350,57 @@ final class AppStore: ObservableObject {
                 damaged = true
                 primary = nil
             }
-            // A downgrade must not replace a newer schema, even if it only exists in the backup.
+            // Inspect the schema even when no recovery is needed. Only open the
+            // backup's keychain item if the backup will actually supply data.
             let backup: PersistedStore?
             do {
-                let candidate = try readStore(backupStoreURL)
-                if let candidate, !candidate.missingSections.isEmpty,
-                   let primary, primary.missingSections.isEmpty, primary.droppedCorruptItemCount == 0 {
-                    guard candidate.schemaVersion <= primary.schemaVersion else { throw StoreReadError.unsupported }
-                    try preserveCopy(backupStoreURL, prefix: "store.partial-backup")
-                    backup = nil
-                } else {
-                    backup = candidate
-                }
-            } catch let error as CredentialError {
-                throw error
+                backup = try readStore(backupStoreURL)
             } catch StoreReadError.unsupported {
                 throw StoreReadError.unsupported
             } catch {
-                guard primary != nil else { throw error }
+                guard let primary, primary.missingSections.isEmpty else { throw error }
                 try preserveCopy(backupStoreURL, prefix: "store.invalid-backup")
                 backup = nil
             }
             if var primary {
+                if let backup, backup.schemaVersion > primary.schemaVersion {
+                    throw StoreReadError.newerBackup
+                }
                 if !primary.missingSections.isEmpty {
-                    guard let backup, primary.schemaVersion == backup.schemaVersion,
+                    guard var backup, primary.schemaVersion == backup.schemaVersion,
                           primary.credentialID == backup.credentialID,
                           backup.missingSections.isEmpty, backup.droppedCorruptItemCount == 0 else {
                         throw StoreReadError.incomplete
                     }
+                    try diskWriter.hydrate(&backup)
                     primary.restoreMissingSections(from: backup)
                     try diskWriter.hydrate(&primary)
                     let copy = try preserveCopy(storeURL, prefix: "store.partial")
                     try preserveCopy(backupStoreURL, prefix: "store.last-good")
                     storeRecoveryMessage = "已从备份补齐缺失的配置区，原件保存在 \(copy)"
-                } else if primary.droppedCorruptItemCount > 0 {
-                    let copy = try preserveCopy(storeURL, prefix: "store.partial")
-                    if let backup, backup.missingSections.isEmpty, backup.droppedCorruptItemCount == 0 {
-                        try preserveCopy(backupStoreURL, prefix: "store.last-good")
-                    }
-                    storeRecoveryMessage = "已修复或跳过 \(primary.droppedCorruptItemCount) 个异常字段或条目，原件保存在 \(copy)"
                 } else {
-                    storeRecoveryMessage = nil
+                    try diskWriter.hydrate(&primary)
+                    if let backup, !backup.missingSections.isEmpty || backup.droppedCorruptItemCount > 0 {
+                        try preserveCopy(backupStoreURL, prefix: "store.partial-backup")
+                    }
+                    if primary.droppedCorruptItemCount > 0 {
+                        let copy = try preserveCopy(storeURL, prefix: "store.partial")
+                        if var backup, backup.missingSections.isEmpty, backup.droppedCorruptItemCount == 0 {
+                            try diskWriter.hydrate(&backup)
+                            try preserveCopy(backupStoreURL, prefix: "store.last-good")
+                        }
+                        storeRecoveryMessage = "已修复或跳过 \(primary.droppedCorruptItemCount) 个异常字段或条目，原件保存在 \(copy)"
+                    } else {
+                        storeRecoveryMessage = nil
+                    }
                 }
                 applyDecodedStore(primary)
-            } else if let backup {
+            } else if var backup {
                 if !backup.missingSections.isEmpty || backup.droppedCorruptItemCount > 0 {
                     try preserveCopy(backupStoreURL, prefix: "store.partial-backup")
                     throw StoreReadError.partialBackup
                 }
+                try diskWriter.hydrate(&backup)
                 if damaged { try preserveCopy(storeURL, prefix: "store.corrupted") }
                 applyDecodedStore(backup)
                 storeRecoveryMessage = "已从有效备份恢复配置。下次保存时将重新写入主文件。"

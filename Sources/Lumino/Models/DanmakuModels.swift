@@ -115,14 +115,26 @@ struct DanmakuSettings: Codable, Equatable {
     // Missing on older installations. Do not send a title until the user chooses.
     var onlineMatching: Bool?
     var confirmedHTTPHost: String?
-    var httpHost: String? {
+    var validatedEndpointURL: URL? {
         let address = customApiURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: address), SystemProxyDetector.needsHTTPWarning(url),
+        guard var parts = URLComponents(string: address.isEmpty ? "https://api.dandanplay.net" : address),
+              let scheme = parts.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = parts.host, !host.trimmingCharacters(in: CharacterSet(charactersIn: ". ")).isEmpty,
+              !host.contains(where: { $0.isWhitespace }), (1...65535).contains(parts.port ?? 80),
+              parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil else { return nil }
+        var path = parts.percentEncodedPath
+        while path.hasSuffix("/") { path.removeLast() }
+        if path.lowercased().hasSuffix("/api/v2") { path.removeLast(7) }
+        parts.percentEncodedPath = path
+        return parts.url
+    }
+    var httpHost: String? {
+        guard let url = validatedEndpointURL, SystemProxyDetector.needsHTTPWarning(url),
               let host = url.host else { return nil }
         return host.lowercased() + ":" + String(url.port ?? 80)
     }
     var permitsEndpoint: Bool {
-        httpHost == nil || httpHost == confirmedHTTPHost
+        validatedEndpointURL != nil && (httpHost == nil || httpHost == confirmedHTTPHost)
     }
     var sourceMode: DanmakuSourceMode = .builtin
     var enableBilibili: Bool = true
@@ -132,8 +144,7 @@ struct DanmakuSettings: Codable, Equatable {
     var appSecret: String = ""
 
     var needsOfficialCredentials: Bool {
-        let address = customApiURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (address.isEmpty || URL(string: address)?.host?.lowercased() == "api.dandanplay.net")
+        validatedEndpointURL?.host?.lowercased() == "api.dandanplay.net"
             && [appId, appSecret].contains { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     }
     var opacity: Double = 0.88

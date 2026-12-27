@@ -848,23 +848,25 @@ struct DetailView: View {
     // MARK: - Data Loading & Sync
 
     private func loadCollectionPage() async {
+        guard !Task.isCancelled else { return }
+        let revision = collectionRevision
         let start = collectionOffset
         collectionLoading = true
+        defer { if revision == collectionRevision { collectionLoading = false } }
         collectionFailed = false
         do {
             let page = try await EmbyClient.shared.fetchBoxSetPage(server: server, boxSetId: item.id, start: start)
-            guard !Task.isCancelled, start == collectionOffset else { return }
+            guard !Task.isCancelled, revision == collectionRevision, start == collectionOffset else { return }
             var seen = Set(collectionItems.map(\.id))
             let fresh = page.items.filter { seen.insert($0.id).inserted }
             collectionItems.append(contentsOf: fresh)
             collectionOffset = page.nextOffset
             collectionHasMore = page.hasMore && page.nextOffset > start && (!fresh.isEmpty || page.items.isEmpty)
         } catch {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, revision == collectionRevision else { return }
             collectionFailed = true
         }
-        completedCollectionRevision = collectionRevision
-        collectionLoading = false
+        completedCollectionRevision = revision
     }
 
     private func loadFullDetails() async {

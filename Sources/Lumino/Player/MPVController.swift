@@ -151,7 +151,7 @@ private final class MPVQueueResources {
     var startedPlayback = false
     var requestedPause = false
     var seekID: UInt64 = 0
-    var pendingSeek: (id: UInt64, target: Double, exact: Bool)?
+    var pendingSeek: (id: UInt64, target: Double, exact: Bool, replay: Bool)?
     var seekAccepted = false
     var restartSeen = false
     var seekVerifyTimer: DispatchSourceTimer?
@@ -307,6 +307,7 @@ final class MPVController: ObservableObject {
     @Published private(set) var isSeekable = false
     @Published var hasLoadedFile: Bool = false
     @Published var isAtEOF: Bool = false
+    var fileUnloadedAtEOF: Bool { isAtEOF && !hasLoadedFile }
 
     // Session-attributed callbacks (P1-03, P1-04)
     var onFileLoaded: ((UInt64) -> Void)?
@@ -393,6 +394,10 @@ final class MPVController: ObservableObject {
     }
 
     #if LUMINO_RENDER_CHECKS
+    func unloadOnNextEOFForTesting() {
+        mpvQueue.async { self.setProperty("keep-open", "no") }
+    }
+
     func outputPixelSize() async -> CGSize {
         await withCheckedContinuation { readOutputSize($0) }
     }
@@ -787,6 +792,10 @@ final class MPVController: ObservableObject {
     }
 
     private func checkProgress(_ sid: UInt64, now: Double) {
+        if isAtEOF {
+            monitor?.schedule(deadline: .distantFuture)
+            return
+        }
         if !hasLoadedFile || pendingPosition != nil {
             let positioning = pendingPosition != nil
             if now - waitSince >= (positioning ? 14 : 20) {
@@ -794,7 +803,7 @@ final class MPVController: ObservableObject {
             }
             return
         }
-        if isPaused || isAtEOF {
+        if isPaused {
             lastAdvance = now
             monitor?.schedule(deadline: .distantFuture)
             return
@@ -859,8 +868,7 @@ final class MPVController: ObservableObject {
 
     func togglePlayPause() {
         if isAtEOF {
-            seek(to: 0)
-            setPaused(false)
+            seek(to: 0, replay: true)
         } else {
             setPaused(!pauseIntent)
         }
@@ -887,8 +895,13 @@ final class MPVController: ObservableObject {
         monitor?.schedule(deadline: .now() + 1, repeating: 1, leeway: .milliseconds(150))
     }
 
-    func seek(to seconds: Double, exact: Bool = true) {
+    func seek(to seconds: Double, exact: Bool = true, replay: Bool = false) {
         guard hasLoadedFile, seconds.isFinite, errorMessage == nil else { return }
+        if replay {
+            // Unpausing before the seek lets keep-open pause the old last frame again.
+            pauseIntent = false
+            stateLock.withLock { desiredPause = false }
+        }
         let target = max(0, duration > 0 ? min(seconds, max(0, duration - 0.05)) : seconds)
         let sid = stateLock.withLock { latestRequestedSessionId }
         seekGeneration &+= 1
@@ -909,10 +922,14 @@ final class MPVController: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.065) { [weak self] in
             guard let self, self.seekGeneration == generation, self.isLatestSession(sid) else { return }
             self.mpvQueue.async { [weak self] in
-                guard let self, self.isLatestSession(sid), self.resources.sessionHasLoadedFile else { return }
+                guard let self, self.isLatestSession(sid) else { return }
+                guard self.resources.sessionHasLoadedFile else {
+                    self.rejectSeek(sid, generation)
+                    return
+                }
                 self.resources.cancelSeekVerify()
                 self.resources.seekID = generation
-                self.resources.pendingSeek = (generation, target, exact)
+                self.resources.pendingSeek = (generation, target, exact, replay)
                 self.resources.seekAccepted = false
                 self.resources.restartSeen = false
                 self.resources.releaseSleepAssertion()
@@ -1513,9 +1530,14 @@ final class MPVController: ObservableObject {
         case MPV_EVENT_END_FILE:
             if let data = event.data?.assumingMemoryBound(to: mpv_event_end_file.self).pointee {
                 guard data.playlist_entry_id == resources.expectedEntry, isLatestSession(sessionId) else { return }
-                if data.reason == MPV_END_FILE_REASON_EOF, resources.startedPlayback, resources.pendingSeek == nil {
+                if data.reason == MPV_END_FILE_REASON_EOF, resources.startedPlayback {
                     let generation = resources.seekID
-                    DispatchQueue.main.async { self.finishEOF(sessionId, generation: generation) }
+                    if resources.pendingSeek != nil {
+                        // No decoder restart can confirm an uncommitted position after unload.
+                        rejectSeek(sessionId, generation)
+                    } else {
+                        DispatchQueue.main.async { self.finishEOF(sessionId, generation: generation, unloaded: true) }
+                    }
                 }
                 resources.startedEntry = nil
                 resources.sessionHasLoadedFile = false
@@ -1749,6 +1771,10 @@ final class MPVController: ObservableObject {
                 requestVideoResize()
             }
         }
+        if seek?.replay == true, !reachedEOF {
+            resources.requestedPause = stateLock.withLock { desiredPause }
+            setProperty("pause", resources.requestedPause)
+        }
         let paused = getFlag("pause")
         let buffering = getFlag("paused-for-cache")
         resources.startedPlayback = true
@@ -1796,9 +1822,13 @@ final class MPVController: ObservableObject {
 
     // Main queue only. A final seek may deliver EOF before restart, or both
     // the property and END_FILE may arrive for the same playback cycle.
-    private func finishEOF(_ sid: UInt64, generation: UInt64) {
+    private func finishEOF(_ sid: UInt64, generation: UInt64, unloaded: Bool = false) {
         guard isLatestSession(sid), generation == seekGeneration, pendingPosition == nil,
-              hasLoadedFile, !isAtEOF else { return }
+              hasLoadedFile else { return }
+        // END_FILE may follow eof-reached. Retire the file even if completion
+        // has already been reported, without scheduling auto-advance twice.
+        if unloaded { hasLoadedFile = false }
+        guard !isAtEOF else { return }
         isAtEOF = true
         isPlaying = false
         isPaused = true
@@ -2046,7 +2076,7 @@ final class MPVController: ObservableObject {
                 let freshPos = readCurrentTimePosOnQueue()
                 let generation = resources.seekID
                 DispatchQueue.main.async {
-                    guard self.isLatestSession(sessionId) else { return }
+                    guard self.isLatestSession(sessionId), generation == self.seekGeneration, !self.isAtEOF else { return }
                     if !paused && self.isPaused { self.resumeMonitor() }
                     if let freshPos, self.pendingPosition == nil, self.hasLoadedFile, generation == self.seekGeneration {
                         self.timePosWallTime = freshPos.wallTime

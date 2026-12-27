@@ -46,7 +46,7 @@ final class EmbyTransport: @unchecked Sendable {
 }
 
 // Each request owns its trust exception. Never forward server credentials on
-// a cross-origin redirect. Only public image/subtitle GETs may follow one.
+// a cross-origin redirect. Only public GETs and HEAD probes may follow one.
 final class OriginPolicy: NSObject, URLSessionTaskDelegate, Sendable {
     let origin: URL
     let allowSelfSigned: Bool
@@ -71,8 +71,10 @@ final class OriginPolicy: NSObject, URLSessionTaskDelegate, Sendable {
     }
 
     func redirected(_ request: URLRequest, from source: URL?) -> URLRequest? {
-        guard let url = request.url, let source else { return nil }
-        if SystemProxyDetector.isLocalOrPrivateHost(url.host ?? ""),
+        guard let url = request.url, let source, let targetHost = url.host, !targetHost.isEmpty,
+              url.user == nil, url.password == nil,
+              !(source.scheme?.lowercased() == "https" && url.scheme?.lowercased() == "http") else { return nil }
+        if SystemProxyDetector.isLocalOrPrivateHost(targetHost),
            (!SystemProxyDetector.isLocalOrPrivateHost(origin.host ?? "")
             || !SystemProxyDetector.isLocalOrPrivateHost(source.host ?? "")) { return nil }
         let sameOriginAsSource = EmbyClient.isSameOrigin(url, source)
@@ -84,27 +86,30 @@ final class OriginPolicy: NSObject, URLSessionTaskDelegate, Sendable {
             return request
         }
         if EmbyClient.isSameHostHTTPSUpgrade(from: source, to: url),
-           upgradedFromRoot,
-           url.user == nil, url.password == nil {
+           upgradedFromRoot {
             return request
         }
 
-        guard allowsPublicRedirect, url.user == nil, url.password == nil,
-              request.httpMethod == "GET" else { return nil }
+        guard allowsPublicRedirect, request.httpMethod == "GET" || request.httpMethod == "HEAD" else { return nil }
         if url.scheme?.lowercased() != "https" {
             // Only allow a port change on the very same LAN host. Never downgrade
             // an HTTPS hop or forward the original account's query credentials.
             guard origin.scheme?.lowercased() == "http", source.scheme?.lowercased() == "http", url.scheme?.lowercased() == "http",
                   let host = origin.host?.lowercased(),
-                  SystemProxyDetector.isLANHost(host) || host == "127.0.0.1" || host == "localhost",
+                  SystemProxyDetector.isLocalOrPrivateHost(host, unicastOnly: true),
                   source.host?.lowercased() == host, url.host?.lowercased() == host else { return nil }
         }
         let sensitive = ["api_key", "x-emby-token", "token", "access_token"]
         let secrets = URLComponents(url: origin, resolvingAgainstBaseURL: false)?.queryItems?
             .filter { sensitive.contains($0.name.lowercased()) }.compactMap(\.value) ?? []
         if let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
-           items.contains(where: { secrets.contains($0.value ?? "") }) { return nil }
-        return URLRequest(url: url)
+           items.contains(where: {
+               secrets.contains($0.value ?? "") ||
+                   (url.scheme?.lowercased() == "http" && sensitive.contains($0.name.lowercased()))
+           }) { return nil }
+        var clean = URLRequest(url: url)
+        clean.httpMethod = request.httpMethod
+        return clean
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,

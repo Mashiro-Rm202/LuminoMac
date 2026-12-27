@@ -163,8 +163,7 @@ struct PlayerView: View {
                         withAnimation(.easeOut(duration: 0.2)) { activePanel = .none }
                     } else {
                         cancelNextEpisodeCountdown()
-                        togglePlayback()
-                        showOSD(mpv.pauseIntent ? "已暂停" : "继续播放")
+                        togglePlayback(showStatus: true)
                     }
                     wakeControls()
                 }
@@ -669,7 +668,7 @@ struct PlayerView: View {
 
     private var isEffectivelyLive: Bool {
         currentRequest.isLive
-            || (currentRequest.isRemoteStream && mpv.hasLoadedFile && !mpv.isSeekable && mpv.duration <= 0 && currentRequest.durationHint <= 0)
+            || (currentRequest.isRemoteStream && (mpv.hasLoadedFile || mpv.isAtEOF) && !mpv.isSeekable && mpv.duration <= 0 && currentRequest.durationHint <= 0)
     }
 
     private var canSeek: Bool {
@@ -1885,23 +1884,30 @@ struct PlayerView: View {
         }
     }
 
-    private func togglePlayback() {
-        if playbackPhase == .ended && isEffectivelyLive { retryCurrentPlayback() }
-        else { mpv.togglePlayPause() }
+    private func togglePlayback(showStatus: Bool = false) {
+        if mpv.isAtEOF && (isEffectivelyLive || mpv.fileUnloadedAtEOF) {
+            retryCurrentPlayback(fromStart: true)
+            return
+        }
+        mpv.togglePlayPause()
+        if showStatus { showOSD(mpv.pauseIntent ? "已暂停" : "继续播放") }
     }
 
-    private func retryCurrentPlayback() {
+    private var hasDanmakuToKeep: Bool { isLoadingDanmaku || !danmakuComments.isEmpty }
+
+    private func retryCurrentPlayback(fromStart: Bool = false) {
         cancelNextEpisodeCountdown()
         let req = currentRequest
-        let resumePos = isEffectivelyLive ? 0 : mpv.retryPosition
-        let paused = !isEffectivelyLive && mpv.pauseIntent
+        let restart = fromStart || isEffectivelyLive
+        let resumePos = restart ? 0 : mpv.retryPosition
+        let paused = !restart && mpv.pauseIntent
         if req.isLocal {
-            startPlayback(for: req, resumeAt: resumePos, paused: paused)
+            startPlayback(for: req, preserveDanmaku: hasDanmakuToKeep, resumeAt: resumePos, paused: paused)
             return
         }
         if req.isRemoteStream {
             guard let sourceURL = req.sourceURLString else {
-                startPlayback(for: req, resumeAt: resumePos, paused: paused)
+                startPlayback(for: req, preserveDanmaku: hasDanmakuToKeep, resumeAt: resumePos, paused: paused)
                 return
             }
             episodeLoadVersion += 1
@@ -1950,7 +1956,7 @@ struct PlayerView: View {
                         playlist: [],
                         currentIndex: 0
                     )
-                    startPlayback(for: refreshed, preserveDanmaku: isLoadingDanmaku || !danmakuComments.isEmpty, paused: paused)
+                    startPlayback(for: refreshed, preserveDanmaku: hasDanmakuToKeep, paused: paused)
                 } catch is CancellationError {
                     return
                 } catch {
@@ -1961,7 +1967,7 @@ struct PlayerView: View {
             return
         }
         guard let server = req.server, let item = req.embyItem else {
-            startPlayback(for: req, resumeAt: resumePos, paused: paused)
+            startPlayback(for: req, preserveDanmaku: hasDanmakuToKeep, resumeAt: resumePos, paused: paused)
             return
         }
 
@@ -2005,7 +2011,7 @@ struct PlayerView: View {
                     playlist: episodes.items,
                     currentIndex: episodes.index
                 )
-                startPlayback(for: refreshed, preserveDanmaku: isLoadingDanmaku || !danmakuComments.isEmpty, paused: paused)
+                startPlayback(for: refreshed, preserveDanmaku: hasDanmakuToKeep, paused: paused)
             } catch is CancellationError {
                 return
             } catch {
@@ -2262,7 +2268,7 @@ struct PlayerView: View {
         if mpv.usingRanges, currentRequest.embyItem != nil, !mpv.isAtEOF {
             let resume = mpv.retryPosition
             showOSD(mpv.failedTarget == nil ? "分段读取不可用，切换兼容模式" : "切换兼容模式，重试定位")
-            startPlayback(for: currentRequest, preserveDanmaku: isLoadingDanmaku || !danmakuComments.isEmpty,
+            startPlayback(for: currentRequest, preserveDanmaku: hasDanmakuToKeep,
                           compatibility: true, resumeAt: resume, paused: mpv.pauseIntent)
             return
         }
@@ -2404,7 +2410,7 @@ struct PlayerView: View {
             currentIndex: episodes.index
         )
         showOSD(osdText)
-        startPlayback(for: fallbackReq, preserveDanmaku: isLoadingDanmaku || !danmakuComments.isEmpty, paused: mpv.pauseIntent)
+        startPlayback(for: fallbackReq, preserveDanmaku: hasDanmakuToKeep, paused: mpv.pauseIntent)
     }
 
     private func exitPlayer() {
@@ -2617,7 +2623,7 @@ struct PlayerView: View {
                     let loaded = imported.comments
                     danmakuComments = loaded
                     danmakuStatusText = "本地弹幕：\(url.lastPathComponent)（\(loaded.count) 条）"
-                    if imported.isPartial { danmakuStatusText += " · 文件不完整" }
+                    if imported.isPartial { danmakuStatusText += " · \(imported.coverageText)" }
                     showOSD(danmakuStatusText)
                     isLoadingDanmaku = false
                 } catch is CancellationError {
@@ -2903,8 +2909,7 @@ struct PlayerView: View {
             case 49: // Space
                 if !event.isARepeat {
                     cancelNextEpisodeCountdown()
-                    togglePlayback()
-                    showOSD(mpv.pauseIntent ? "已暂停" : "继续播放")
+                    togglePlayback(showStatus: true)
                     wakeControls()
                 }
                 return nil

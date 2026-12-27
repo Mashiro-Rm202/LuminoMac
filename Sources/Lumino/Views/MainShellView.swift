@@ -6,6 +6,11 @@ struct MainShellView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.colorScheme) private var systemScheme
 
+    @Environment(\.accessibilityReduceTransparency) private var systemReduceTransparency
+    private var effectiveReduceTransparency: Bool {
+        systemReduceTransparency || store.preferences.reduceTransparency
+    }
+
     @State private var isDropTargeted = false
 
     private var activeScheme: ColorScheme {
@@ -129,7 +134,7 @@ struct MainShellView: View {
             }
         }
         .environment(\.luminoPalette, palette)
-        .environment(\.luminoReduceTransparency, store.preferences.reduceTransparency)
+        .environment(\.luminoReduceTransparency, effectiveReduceTransparency)
         .preferredColorScheme(store.preferences.themeMode.preferredColorScheme)
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
             handleDrop(providers)
@@ -138,7 +143,7 @@ struct MainShellView: View {
             OpenStreamSheet()
                 .environmentObject(store)
                 .environment(\.luminoPalette, palette)
-                .environment(\.luminoReduceTransparency, store.preferences.reduceTransparency)
+                .environment(\.luminoReduceTransparency, effectiveReduceTransparency)
                 .preferredColorScheme(activeScheme)
         }
         .task {
@@ -274,7 +279,7 @@ struct MainShellView: View {
         }
         .frame(width: LuminoMetrics.sidebarWidth)
         .background {
-            if store.preferences.reduceTransparency {
+            if effectiveReduceTransparency {
                 palette.backgroundElevated
             } else {
                 VisualEffectBlur(material: .sidebar, blendingMode: .behindWindow)

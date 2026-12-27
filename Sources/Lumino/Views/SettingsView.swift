@@ -318,7 +318,10 @@ struct SettingsView: View {
                             }
                             TextField("https://api.dandanplay.net 或自建服务地址", text: $store.preferences.danmaku.customApiURL)
                                 .textFieldStyle(.roundedBorder)
-                            if let host = store.preferences.danmaku.httpHost {
+                            if store.preferences.danmaku.validatedEndpointURL == nil {
+                                Text("请填写有效的 HTTP 或 HTTPS 服务地址，不要包含账号、密码、查询参数或锚点。")
+                                    .font(.caption).foregroundStyle(palette.warning)
+                            } else if let host = store.preferences.danmaku.httpHost {
                                 Toggle("此 HTTP 接口会明文传输搜索词和认证信息，仍允许连接", isOn: Binding(
                                     get: { store.preferences.danmaku.confirmedHTTPHost == host },
                                     set: { store.preferences.danmaku.confirmedHTTPHost = $0 ? host : nil }

@@ -534,7 +534,8 @@ final class EmbyClient {
                 URLQueryItem(name: "Recursive", value: "true"),
                 URLQueryItem(name: "Filters", value: "IsFavorite"),
                 URLQueryItem(name: "StartIndex", value: String(start)),
-                URLQueryItem(name: "IncludeItemTypes", value: "Movie,Series,Episode,Video"),
+                URLQueryItem(name: "IncludeItemTypes", value: "Movie,Series,BoxSet,Episode,Video"),
+                URLQueryItem(name: "EnableTotalRecordCount", value: "true"),
                 URLQueryItem(name: "SortBy", value: "SortName"),
                 URLQueryItem(name: "Limit", value: "\(limit)"),
                 URLQueryItem(name: "Fields", value: "Overview,Genres,MediaSources,UserData,ProductionYear,PremiereDate,DateCreated,CommunityRating")

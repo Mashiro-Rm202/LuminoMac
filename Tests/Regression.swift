@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import CLibMPV
 
 private final class MockHTTP: URLProtocol {
@@ -18,8 +19,16 @@ private final class MockHTTP: URLProtocol {
         case "/Users/u/Items/e1":
             body = #"{"Id":"e1","Name":"one","Type":"Episode","SeriesId":"series","ParentIndexNumber":1}"#
         case "/Shows/paged/Episodes", "/Users/paged-user/Items":
-            let offset = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "StartIndex" }?.value
-            if offset == "0" {
+            let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            let offset = query.first { $0.name == "StartIndex" }?.value
+            let favorites = query.contains(URLQueryItem(name: "Filters", value: "IsFavorite"))
+            if favorites {
+                precondition(query.contains(URLQueryItem(name: "EnableTotalRecordCount", value: "true")))
+                precondition(query.first { $0.name == "IncludeItemTypes" }?.value?.split(separator: ",").contains("BoxSet") == true)
+            }
+            if favorites && offset == "0" {
+                body = #"{"Items":[{"Id":"one","Name":"One","Type":"BoxSet"},{"Id":"two","Name":"Two","Type":"Episode"}],"TotalRecordCount":3}"#
+            } else if offset == "0" {
                 body = #"{"Items":[{"Id":"one","Name":"One","Type":"Episode"},{"Id":"two","Name":"Two","Type":"Episode"}],"TotalRecordCount":3}"#
             } else {
                 precondition(offset == "2")
@@ -57,10 +66,18 @@ private final class MockHTTP: URLProtocol {
             body = #"{"MediaSources":[{"Id":"m","DirectStreamUrl":"https://cdn.test/a","MediaStreams":[{"Index":1,"Type":"Subtitle","IsExternal":true,"DeliveryUrl":"https://media.test/a.srt"},{"Index":2,"Type":"Subtitle","IsExternal":true,"DeliveryUrl":"https://cdn.test/a.vtt"}]}]}"#
         case "/api/v2/search/episodes":
             body = #"{"success":true,"animes":[{"animeTitle":"A","episodes":[{"episodeId":1,"episodeTitle":"第1集"}]},{"animeTitle":"A","episodes":[{"episodeId":2,"episodeTitle":"开幕"}]}]}"#
+        case "/prefix/api/v2/comment/ep:42":
+            let timestamp = request.value(forHTTPHeaderField: "X-Timestamp")!
+            let path = url.path(percentEncoded: true)
+            precondition(path == "/prefix/api/v2/comment/ep%3A42")
+            let signed = "test" + timestamp + path + "fixture"
+            let signature = Data(SHA256.hash(data: Data(signed.utf8))).base64EncodedString()
+            precondition(request.value(forHTTPHeaderField: "X-Signature") == signature)
+            body = #"{"comments":[{"cid":"remote","p":"2,1,1","m":"ok"}]}"#
         case "/barrage/base/error":
             body = #"{"segment_index":{"1":{"segment_name":"1"}}}"#
         case "/barrage/base/partial":
-            body = #"{"segment_index":{"1":{"segment_name":"1"},"2":{"segment_name":"2"}}}"#
+            body = #"{"segment_index":{"1":{"segment_name":"../bad?query"},"2":{"segment_name":"2"}}}"#
         case "/barrage/segment/partial/2":
             body = #"{"barrage_list":[{"id":"x","content":"test","time_offset":1}]}"#
         default:
@@ -156,6 +173,30 @@ struct Regression {
             precondition(!cleared.isStoreWriteBlocked && cleared.history.isEmpty)
             try bytes.write(to: primary)
             print("PASS protected partial recovery, credential mismatch, incomplete backup and explicit empty history")
+
+            var stale = try JSONSerialization.jsonObject(with: mirror) as! [String: Any]
+            stale["credentialID"] = UUID().uuidString
+            for bad in [try JSONSerialization.data(withJSONObject: stale), Data(modified.utf8)] {
+                try bad.write(to: backup)
+                try bytes.write(to: primary)
+                let healthy = reopen()
+                precondition(!healthy.isStoreWriteBlocked && healthy.history.first?.id == "kept")
+                precondition(healthy.servers.first?.accessToken == server.accessToken)
+                precondition(healthy.preferences.danmaku.appSecret == "fixture-secret")
+                try Data("{".utf8).write(to: primary)
+                precondition(reopen().isStoreWriteBlocked)
+                try incomplete.write(to: primary)
+                precondition(reopen().isStoreWriteBlocked)
+                try bytes.write(to: primary)
+                try healthy.flushSavesSync()
+                let healed = try Data(contentsOf: backup)
+                let saved = try Data(contentsOf: primary)
+                precondition(healed == saved && !reopen().isStoreWriteBlocked)
+            }
+            try originalBytes.write(to: primary)
+            try mirror.write(to: backup)
+            precondition(reopen().isStoreWriteBlocked)
+            print("PASS stale vault backup cannot block healthy primary, unsafe recovery and downgrade blocked")
         }
         let restored = open()
         precondition(restored.protectsCredentials && restored.servers.first?.accessToken == server.accessToken)
@@ -165,6 +206,50 @@ struct Regression {
         precondition(!legacy.protectsCredentials && legacy.servers.first?.accessToken == server.accessToken)
         precondition(memory.values.isEmpty && legacy.preferences.danmaku.appSecret == "fixture-secret")
         print("PASS credential opt-in, redacted mirror, denied access, changed origin, legacy restore")
+    }
+
+    static func checkCommentInputs(_ dm: DanmakuService, settings: DanmakuSettings, root: URL) async throws {
+        var options = settings
+        for invalid in ["file:///tmp", "ftp://host", "javascript:alert(1)", "http:///path", "https://", "https://name@host", "https://host?query=1"] {
+            options.customApiURL = invalid
+            precondition(!options.permitsEndpoint)
+        }
+        options.customApiURL = ""
+        precondition(options.permitsEndpoint && options.needsOfficialCredentials)
+        options.customApiURL = "https://media.test/prefix/api/v2/"
+        options.appId = "test"
+        options.appSecret = "fixture"
+        func entry(_ platform: String, _ id: String) -> DanmakuCandidate {
+            DanmakuCandidate(id: id, platform: platform, platformLabel: "", title: "", subtitle: "",
+                             episodeTitle: nil, episodeNumber: nil, targetId: id, extraId: nil)
+        }
+        for id in ["", ".", "..", "../../admin?x=1", "bad#x", "a/b", "a\\b", "%2e%2e", "a\nb"] {
+            for platform in ["dandanplay", "qq"] {
+                do {
+                    _ = try await dm.fetchComments(for: entry(platform, id), settings: options)
+                    fatalError("invalid identifier accepted")
+                } catch let error as URLError { precondition(error.code == .badURL) }
+            }
+        }
+        let signed = try await dm.fetchComments(for: entry("dandanplay", "ep:42"), settings: options)
+        precondition(signed.comments.first?.id == "dandanplay:remote:0")
+        print("PASS comment endpoint, single path segment and signed encoded path")
+        for ext in ["xml", "json"] {
+            let file = root.appendingPathComponent("comments." + ext)
+            let count = 200_000
+            let text: String
+            if ext == "xml" {
+                text = "<i>" + String(repeating: #"<d p="1,1,25,1">x</d>"#, count: count) + "</i>"
+            } else {
+                let row = #"{"p":"1,1,1","m":"x"}"#
+                text = #"{"comments":["# + String(repeating: row + ",", count: count - 1) + row + "]}"
+            }
+            try Data(text.utf8).write(to: file)
+            let result = try dm.loadLocalResult(url: file)
+            precondition(result.budgetReached && !result.incompleteXML && result.comments.count == 150_000)
+            precondition(result.coverageText.contains("上限") && result.comments.first?.source == "local")
+            print("PASS bounded \(ext) import 200000 -> 150000")
+        }
     }
 
     @MainActor static func main() async throws {
@@ -282,6 +367,7 @@ struct Regression {
             paged.activeServerId = server.id
             await paged.refreshFavorites()
             precondition(paged.hasMoreFavorites && paged.favoriteItems.count == 2)
+            precondition(paged.favoriteItems.first?.type == "BoxSet")
             await paged.refreshFavorites(more: true)
             precondition(!paged.hasMoreFavorites && paged.favoriteItems.map(\.id) == ["one", "two", "three"])
             let first = try await api.fetchBoxSetPage(server: server, boxSetId: "box", start: 0)
@@ -358,12 +444,36 @@ struct Regression {
             precondition(redirect("http://192.168.1.26:8097/poster") == nil)
             precondition(!SystemProxyDetector.isLANHost("10.untrusted.test"))
             precondition(redirect("HTTP://192.168.1.25:8097/poster") != nil)
+            for invalid in ["", " ", ".", "...", "[]", "a b", "-", "-invalid"] {
+                precondition(!SystemProxyDetector.isLocalOrPrivateHost(invalid))
+            }
+            for address in ["0.0.0.0", "224.0.0.1", "[::]", "[ff02::1]"] {
+                precondition(SystemProxyDetector.isLocalOrPrivateHost(address))
+                precondition(!SystemProxyDetector.isLocalOrPrivateHost(address, unicastOnly: true))
+            }
             let web = URL(string: "https://media.test/image")!
             let publicPolicy = OriginPolicy(web, allowSelfSigned: false, allowsPublicRedirect: true)
             for host in ["nas", "100.64.0.1", "169.254.1.9", "[fd00::1]", "[fe80::1]", "[::ffff:127.0.0.1]", "[::1]"] {
                 precondition(SystemProxyDetector.isLocalOrPrivateHost(host), host)
                 let destination = URL(string: "https://\(host)/image")!
                 precondition(publicPolicy.redirected(URLRequest(url: destination), from: web) == nil)
+                var head = URLRequest(url: destination)
+                head.httpMethod = "HEAD"
+                precondition(publicPolicy.redirected(head, from: web) == nil)
+                let local = URL(string: "http://\(host):8096/image?api_key=fixture")!
+                let policy = OriginPolicy(local, allowSelfSigned: false, allowsPublicRedirect: true)
+                var get = URLRequest(url: URL(string: "http://\(host):5244/public")!)
+                get.setValue("fixture", forHTTPHeaderField: "Authorization")
+                let forwarded = policy.redirected(get, from: local)
+                precondition(forwarded != nil && forwarded?.value(forHTTPHeaderField: "Authorization") == nil)
+                get.url = URL(string: "http://\(host):5244/public?api_key=private")
+                precondition(policy.redirected(get, from: local) == nil)
+            }
+            do {
+                var head = URLRequest(url: URL(string: "https://public.test/poster")!)
+                head.httpMethod = "HEAD"
+                precondition(publicPolicy.redirected(head, from: web)?.httpMethod == "HEAD")
+                print("PASS local port redirects and public HEAD method isolation")
             }
             for rule in ["*", ".test", "*.test", "example.test,media.test:443"] {
                 precondition(SystemProxyDetector.bypassesProxy(web, exceptions: [rule]))
@@ -580,6 +690,7 @@ struct Regression {
             try """
             #!/bin/sh
             test "$1" = "--ignore-config" && test "$2" = "--no-exec" || exit 1
+            test -z "$HTTP_PROXY$HTTPS_PROXY$ALL_PROXY$http_proxy$https_proxy$all_proxy" || exit 2
             case "$*" in
               *large-out*) exec /usr/bin/head -c 16777217 /dev/zero ;;
               *large-err*) exec /usr/bin/head -c 524289 /dev/zero >&2 ;;
@@ -797,6 +908,7 @@ struct Regression {
         settings.customApiURL = "https://media.test"
         let result = await dm.searchCandidates(keyword: "A", episodeNumber: 12, settings: settings)
         precondition(result.candidates.count == 2 && result.candidates.allSatisfy { !$0.isAutoLoadEligible(forTargetEpisode: 12) })
+        try await checkCommentInputs(dm, settings: settings, root: root)
         let ep = DanmakuService.extractSeasonAndEpisode(from: "Anime_S02E08_1080p")
         precondition(ep.season == 2 && ep.episode == 8)
         for (name, episode, title) in [
@@ -823,6 +935,32 @@ struct Regression {
         ] {
             precondition(DanmakuService.extractSeasonAndEpisode(from: name).episode == episode, name)
             precondition(DanmakuService.cleanTitleForSearch(name) == title, name)
+        }
+        let releases: [(String, Int?, String)] = [
+            ("[LoliHouse][你的名字][1080p][HEVC].mkv", nil, "你的名字"),
+            ("【喵萌奶茶屋】【铃芽之旅】【BDRip 1080p】.mkv", nil, "铃芽之旅"),
+            ("[Group][某番剧][OVA][1080p].mkv", nil, "某番剧"),
+            ("[Group][某番剧][SP01][1080p].mkv", nil, "某番剧"),
+            ("名侦探柯南 第1100集.mp4", 1100, "名侦探柯南"),
+            ("[Group][海贼王][1050][1080p].mkv", 1050, "海贼王"),
+            ("[Group] 海贼王 - 1050 [1080p].mkv", 1050, "海贼王"),
+            ("Dune.Part.Two.2024.2160p.WEB-DL.H265.AAC-GROUP.mkv", nil, "Dune Part Two"),
+            ("Oppenheimer.2023.2160p.UHD.BluRay.REMUX.HEVC.DTS-HD.MA.5.1-FGT.mkv", nil, "Oppenheimer"),
+            ("Show.S02E03.1080p.WEB-DL.H.265.AAC-ADWeb.mkv", 3, "Show"),
+            ("Show.S02.1080p.BluRay.x264-GROUP.mkv", nil, "Show"),
+            ("Blade.Runner.2049.2017.2160p.BluRay.x265-GROUP.mkv", nil, "Blade Runner 2049"),
+            ("1917.2019.1080p.WEB-DL.H264.AAC-FGT.mkv", nil, "1917"),
+            ("Movie [2024][1080p].mkv", nil, "Movie"),
+            ("Movie - 2024 [1080p].mkv", nil, "Movie"),
+            ("Blade.Runner.2049.2160p.BluRay.mkv", nil, "Blade Runner 2049"),
+            ("[Group][海贼王][1080][1080p].mkv", 1080, "海贼王"),
+            ("动画 第2024集.mp4", 2024, "动画"),
+            ("[组][动画][1050][1080p].mkv", 1050, "动画")
+        ]
+        for (name, number, title) in releases {
+            let actual = DanmakuService.cleanTitleForSearch(name)
+            precondition(actual == title, "\(name) -> \(actual)")
+            precondition(DanmakuService.extractSeasonAndEpisode(from: name).episode == number, name)
         }
         precondition(DanmakuService.extractSeasonAndEpisode(from: "Movie (2024) [E012].mkv").episode == nil)
         precondition(DanmakuService.extractSeasonAndEpisode(from: "Film (2025) [2160p].mp4").episode == nil)

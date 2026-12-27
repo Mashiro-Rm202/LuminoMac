@@ -30,7 +30,11 @@ final class DanmakuService {
     // MARK: - Title cleaning & Season/Episode Extraction (P1-12)
 
     // A release tag is meaningful only at the end of the title, before technical tags.
-    private static let releaseEpisode = #"(?i)(?:\s+-\s*(\d{1,3})(?:v\d+)?|\[(\d{1,3})(?:v\d+)?\])(?=\s*(?:\[|\(|【|$))"#
+    // Bare four-digit years and resolution tags aren't episode numbers.
+    // Explicit 第...集 / EP... markers are unambiguous and use separate patterns.
+    private static let releaseNumber = #"(?!(?:19\d{2}|20\d{2})\b)(?!(?:1080|2160|4320)\b(?!\]?\s*\[\d{3,4}p))\d{1,4}"#
+    private static let releaseEpisode = #"(?i)(?:\s+-\s*(\#(releaseNumber))(?:v\d+)?|\[(\#(releaseNumber))(?:v\d+)?\])(?=\s*(?:\[|\(|$))"#
+    private static let releaseMetadata = #"(?:\d{3,4}p|4K|UHD|BDRip|BluRay|WEB-?DL|WebRip|REMUX|HEVC|AVC|x26[45]|H\.?26[45]|10bit|OVA|OAD|SP\d*|Movie|剧场版|简体|繁体|简繁|CHS|CHT)"#
 
     private static func normalizedRelease(_ raw: String) -> String {
         raw.replacingOccurrences(of: "【", with: "[").replacingOccurrences(of: "】", with: "]")
@@ -95,7 +99,7 @@ final class DanmakuService {
         // Strip file extension
         s = s.replacingOccurrences(of: #"\.(mkv|mp4|avi|mov|flv|ts|m2ts|webm|rmvb)$"#, with: "", options: [.regularExpression, .caseInsensitive])
         // Preserve the title in [group][title][episode][metadata] releases.
-        if let re = try? NSRegularExpression(pattern: #"(?i)^\s*\[[^\]]+\]\s*\[([^\]]+)\]\s*(?=\[\d{1,3}(?:v\d+)?\]|\[?(?:第\s*\d+\s*[季话話回集]|S\d{1,2}\s*E\d+|EP(?:isode)?\s*\d+|E\d{1,2}\b|\d{1,2}x\d{1,3}\b)|-\s*\d+)"#),
+        if let re = try? NSRegularExpression(pattern: #"(?i)^\s*\[[^\]]+\]\s*\[([^\]]+)\]\s*(?=\[\d{1,4}(?:v\d+)?\]|\[\#(releaseMetadata)(?:\b|\])|\[?(?:第\s*\d+\s*[季话話回集]|S\d{1,2}\s*E\d+|EP(?:isode)?\s*\d+|E\d{1,2}\b|\d{1,2}x\d{1,3}\b)|-\s*\d+)"#),
            let match = re.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)),
            let range = Range(match.range(at: 1), in: s) {
             s = String(s[range])
@@ -104,11 +108,18 @@ final class DanmakuService {
         // Remove [SubGroup] / 【...】 tags
         s = s.replacingOccurrences(of: #"\[[^\]]*\]|【[^】]*】"#, with: " ", options: .regularExpression)
         // Remove S01E02 / EP02 / 第02集 etc.
-        s = s.replacingOccurrences(of: #"(?i)\b(?:S\d{1,2}\s*E\d{1,4}|\d{1,2}x\d{2,3}|Season\s*\d{1,2}|EP(?:isode)?\s*\d{1,4})(?:v\d+)?\b|第\s*\d{1,2}\s*季"#, with: " ", options: .regularExpression)
-        s = s.replacingOccurrences(of: #"第\s*\d{1,3}\s*[集话話回]"#, with: " ", options: .regularExpression)
-        s = s.replacingOccurrences(of: #"(?i)(?<=[\s.])(?:19|20)\d{2}(?=[. ]+(?:\d{3,4}p|WEB|BluRay))|(?<=x26[45])-[A-Za-z0-9]+$"#, with: " ", options: .regularExpression)
-        // Remove resolution / codec tokens
-        s = s.replacingOccurrences(of: #"(?i)\b(2160p|1080p|720p|4k|uhd|hdr10\+?|hdr|dv|dolby|web-?dl|webrip|bluray|bdrip|remux|x264|x265|hevc|h\.?264|h\.?265|av1|aac|flac|dts|10bit|8bit)\b"#, with: " ", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"(?i)\b(?:S\d{1,2}\s*E\d{1,4}|\d{1,2}x\d{2,3}|Season\s*\d{1,2}|S\d{1,2}|EP(?:isode)?\s*\d{1,4})(?:v\d+)?\b|第\s*\d{1,2}\s*季"#, with: " ", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"第\s*\d{1,4}\s*[集话話回]"#, with: " ", options: .regularExpression)
+        // Trim Scene metadata as a unit, including channel counts and group suffixes.
+        // Keep title numbers (1917, Blade Runner 2049) before a separate release year.
+        if let year = s.range(of: #"(?i)(?<=[\s.])(?:19|20)\d{2}(?=[. ]+(?:\d{3,4}p|WEB|BluRay|UHD|BDRip))"#, options: .regularExpression),
+           let number = Int(s[year]), number <= Calendar(identifier: .gregorian).component(.year, from: Date()) + 1 {
+            s.replaceSubrange(year, with: " ")
+        }
+        s = s.replacingOccurrences(of: #"\s+-\s*(?:19|20)\d{2}\s*$"#, with: " ", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"(?i)(?<=[\s.])(?:\d{3,4}p|WEB-?DL|WebRip|BluRay|BDRip|REMUX|UHD|x26[45]|H\.?26[45]|HEVC|AAC|FLAC|DTS|TrueHD|AC3|DDP?\d|Atmos)\b.*$"#, with: " ", options: .regularExpression)
+        // Parenthesized specs and loose tags can remain after removing group labels.
+        s = s.replacingOccurrences(of: #"(?i)\b(2160p|1080p|720p|uhd|hdr10\+?|dv|dolby|web-?dl|webrip|bluray|bdrip|remux|x264|x265|hevc|h\.?264|h\.?265|av1|aac|flac|dts|10bit|8bit)\b|(?<=[. ])(?:4k|hdr)(?=[. ]*$)"#, with: " ", options: .regularExpression)
         s = s.replacingOccurrences(of: #"\(\s*\)|(?i)\bEP?\d{1,4}\b"#, with: " ", options: .regularExpression)
         // Remove trailing year (2024)
         s = s.replacingOccurrences(of: #"\(\s*(19|20)\d{2}\s*\)"#, with: " ", options: .regularExpression)
@@ -131,7 +142,8 @@ final class DanmakuService {
             return DanmakuSearchResult(candidates: [], warnings: ["未允许联网匹配"])
         }
         guard settings.sourceMode != .dandanplay || settings.permitsEndpoint else {
-            return DanmakuSearchResult(candidates: [], warnings: ["请先在设置中确认 HTTP 弹幕接口"])
+            let warning = settings.validatedEndpointURL == nil ? "弹幕接口地址无效，请使用 HTTP 或 HTTPS" : "请先在设置中确认 HTTP 弹幕接口"
+            return DanmakuSearchResult(candidates: [], warnings: [warning])
         }
         let cleanKeyword = Self.cleanTitleForSearch(keyword)
         guard !cleanKeyword.isEmpty else { return DanmakuSearchResult(candidates: [], warnings: []) }
@@ -236,7 +248,7 @@ final class DanmakuService {
         var remainingBytes = 24 * 1024 * 1024
         mutating func accept(_ row: DanmakuComment) -> Bool {
             let bytes = row.text.utf8.count + row.id.utf8.count + row.source.utf8.count
-            guard remainingRows > 0, bytes <= remainingBytes else { return false }
+            guard remainingRows > 0, bytes <= remainingBytes, ContinuousClock.now < deadline else { return false }
             remainingRows -= 1
             remainingBytes -= bytes
             return true
@@ -284,7 +296,7 @@ final class DanmakuService {
         case "qq":
             return try await fetchTencentComments(vid: candidate.targetId, position: position, onPreview: onPreview)
         case "dandanplay":
-            return CommentResult(comments: try await fetchDandanplayComments(episodeId: candidate.targetId, settings: settings))
+            return try await fetchDandanplayComments(episodeId: candidate.targetId, settings: settings)
         default:
             throw URLError(.unsupportedURL)
         }
@@ -296,7 +308,7 @@ final class DanmakuService {
         let data = try handle.read(upToCount: Self.payloadLimit + 1) ?? Data()
         guard data.count <= Self.payloadLimit else { throw URLError(.dataLengthExceedsMaximum) }
         if url.pathExtension.lowercased() == "json" {
-            return CommentResult(comments: try parseDandanplayCommentsJSON(data: data, source: "local"))
+            return try parseDandanplayCommentsJSON(data: data, source: "local")
         }
         return try parseBilibiliXML(data: data, source: "local")
     }
@@ -883,7 +895,8 @@ final class DanmakuService {
     private func fetchTencentComments(
         vid: String, position: Double, onPreview: (@MainActor (CommentResult) -> Void)?
     ) async throws -> CommentResult {
-        guard let baseURL = URL(string: "https://dm.video.qq.com/barrage/base/\(vid)") else {
+        guard let vid = Self.remoteSegment(vid),
+              let baseURL = URL(string: "https://dm.video.qq.com/barrage/base/\(vid)") else {
             throw URLError(.badURL)
         }
         var req = URLRequest(url: baseURL)
@@ -903,8 +916,7 @@ final class DanmakuService {
         var segments: [(name: String, start: Double)] = []
         for (key, value) in segIndex {
             guard let segment = value as? [String: Any],
-                  let name = (segment["segment_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !name.isEmpty else { continue }
+                  let raw = segment["segment_name"] as? String, let name = Self.remoteSegment(raw) else { continue }
             let start = Double("\(segment["segment_start"] ?? key)") ?? 0
             segments.append((name, start.isFinite ? start : 0))
         }
@@ -994,24 +1006,24 @@ final class DanmakuService {
 
     // MARK: - Dandanplay Compatible API
 
-    private func normalizedDandanBase(_ raw: String) -> String {
-        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if s.isEmpty { s = "https://api.dandanplay.net" }
-        while s.hasSuffix("/") { s.removeLast() }
-        if s.lowercased().hasSuffix("/api/v2") {
-            s = String(s.dropLast(7))
-        }
-        return s
+    // Server-provided identifiers must occupy exactly one URL path component.
+    // Reject pre-escaped input so another decode cannot introduce a separator.
+    private static func remoteSegment(_ value: String) -> String? {
+        guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              value != ".", !value.contains(".."),
+              value.rangeOfCharacter(from: CharacterSet(charactersIn: "/\\?#%").union(.controlCharacters)) == nil else { return nil }
+        let encoded = EmbyClient.pathSegment(value)
+        return encoded.isEmpty ? nil : encoded
     }
 
-    private func dandanRequest(url: URL, pathForSignature: String, settings: DanmakuSettings) -> URLRequest {
+    private func dandanRequest(url: URL, settings: DanmakuSettings) -> URLRequest {
         var req = URLRequest(url: url)
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         let appId = settings.appId.trimmingCharacters(in: .whitespacesAndNewlines)
         let secret = settings.appSecret.trimmingCharacters(in: .whitespacesAndNewlines)
         if !appId.isEmpty && !secret.isEmpty {
             let ts = "\(Int(Date().timeIntervalSince1970))"
-            let raw = appId + ts + pathForSignature + secret
+            let raw = appId + ts + url.path(percentEncoded: true) + secret
             let hash = SHA256.hash(data: Data(raw.utf8))
             let sig = Data(hash).base64EncodedString()
             req.setValue(appId, forHTTPHeaderField: "X-AppId")
@@ -1022,7 +1034,7 @@ final class DanmakuService {
     }
 
     private func searchDandanplay(keyword: String, episodeNumber: Int?, settings: DanmakuSettings) async -> (candidates: [DanmakuCandidate], warning: String?) {
-        let base = normalizedDandanBase(settings.customApiURL)
+        guard let base = settings.validatedEndpointURL?.absoluteString else { return ([], "弹弹play 接口地址无效") }
         if settings.needsOfficialCredentials {
             return ([], "请在弹幕设置中填写弹弹play 官方 AppId 和 AppSecret")
         }
@@ -1035,7 +1047,7 @@ final class DanmakuService {
         comps.queryItems = q
         guard let url = comps.url else { return ([], "弹弹play 查询地址无效") }
 
-        let req = dandanRequest(url: url, pathForSignature: path, settings: settings)
+        let req = dandanRequest(url: url, settings: settings)
         let data: Data
         let resp: URLResponse
         do {
@@ -1063,7 +1075,7 @@ final class DanmakuService {
             let episodes = (anime["episodes"] as? [[String: Any]]) ?? []
             for ep in episodes.prefix(4) {
                 let epId = "\(ep["episodeId"] ?? "")"
-                guard !epId.isEmpty else { continue }
+                guard Self.remoteSegment(epId) != nil else { continue }
                 let epTitle = (ep["episodeTitle"] as? String) ?? ""
                 let parsedEp = Self.episodeIndex(epTitle)
                 out.append(DanmakuCandidate(
@@ -1084,13 +1096,12 @@ final class DanmakuService {
         return (out, nil)
     }
 
-    private func fetchDandanplayComments(episodeId: String, settings: DanmakuSettings) async throws -> [DanmakuComment] {
-        let base = normalizedDandanBase(settings.customApiURL)
-        let path = "/api/v2/comment/\(episodeId)"
-        guard let url = URL(string: base + path + "?withRelated=true&chConvert=1") else {
+    private func fetchDandanplayComments(episodeId: String, settings: DanmakuSettings) async throws -> CommentResult {
+        guard let base = settings.validatedEndpointURL?.absoluteString, let id = Self.remoteSegment(episodeId),
+              let url = URL(string: base + "/api/v2/comment/\(id)?withRelated=true&chConvert=1") else {
             throw URLError(.badURL)
         }
-        let req = dandanRequest(url: url, pathForSignature: path, settings: settings)
+        let req = dandanRequest(url: url, settings: settings)
         let (data, resp) = try await fetch(req)
         if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             throw NSError(domain: "DanmakuService", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "弹弹play 返回 HTTP \(http.statusCode)"])
@@ -1106,32 +1117,58 @@ final class DanmakuService {
         xml.delegate = parser
         let ok = xml.parse() && xml.parserError == nil && parser.closedRoot
         try Task.checkCancellation()
-        if !ok && parser.comments.isEmpty {
+        if !ok && !parser.budgetReached && parser.comments.isEmpty {
             let reason = xml.parserError?.localizedDescription ?? "XML 格式无效"
             throw NSError(domain: "DanmakuService", code: 3, userInfo: [NSLocalizedDescriptionKey: "弹幕 XML 解析失败：\(reason)"])
         }
-        return CommentResult(comments: parser.comments.sorted { $0.time < $1.time }, incompleteXML: !ok)
+        return CommentResult(comments: parser.comments.sorted { $0.time < $1.time },
+                             budgetReached: parser.budgetReached, incompleteXML: !ok && !parser.budgetReached)
     }
 
-    private func parseDandanplayCommentsJSON(data: Data, source: String) throws -> [DanmakuComment] {
-        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let list = json["comments"] as? [[String: Any]] else {
-            throw NSError(domain: "DanmakuService", code: 4, userInfo: [NSLocalizedDescriptionKey: "弹幕 JSON 缺少 comments 字段"])
+    // Decode rows on demand instead of materializing the whole comments array
+    // as Foundation dictionaries before applying the display budget.
+    private struct DandanPayload: Decodable {
+        static let sourceKey = CodingUserInfoKey(rawValue: "commentSource")!
+        private enum Key: String, CodingKey { case comments, p, m, cid }
+        let result: CommentResult
+
+        init(from decoder: Decoder) throws {
+            let source = decoder.userInfo[Self.sourceKey] as? String ?? "local"
+            let root = try decoder.container(keyedBy: Key.self)
+            var rows = try root.nestedUnkeyedContainer(forKey: .comments)
+            var budget = CommentBudget()
+            var out: [DanmakuComment] = []
+            var truncated = false
+            while !rows.isAtEnd {
+                try Task.checkCancellation()
+                let index = rows.currentIndex
+                let row = try rows.nestedContainer(keyedBy: Key.self)
+                guard let p = try? row.decode(String.self, forKey: .p),
+                      let text = try? row.decode(String.self, forKey: .m), !text.isEmpty else { continue }
+                let parts = p.split(separator: ",")
+                guard parts.count >= 3, let time = Double(parts[0]), time.isFinite else { continue }
+                let rawMode = Int(parts[1]) ?? 1
+                let mode: DanmakuMode = rawMode == 4 ? .bottom : (rawMode == 5 ? .top : .scroll)
+                let cid = (try? row.decode(String.self, forKey: .cid))
+                    ?? (try? row.decode(Int.self, forKey: .cid)).map(String.init) ?? String(index)
+                let comment = DanmakuComment(id: "\(source):\(cid):\(index)", time: time, mode: mode,
+                                             colorHex: UInt32(parts[2]) ?? 0xFFFFFF, text: text, source: source)
+                guard budget.accept(comment) else { truncated = true; break }
+                out.append(comment)
+            }
+            out.sort { $0.time < $1.time }
+            result = CommentResult(comments: out, budgetReached: truncated)
         }
-        var out: [DanmakuComment] = []
-        for (idx, row) in list.enumerated() {
-            guard let pStr = row["p"] as? String,
-                  let text = row["m"] as? String, !text.isEmpty else { continue }
-            let parts = pStr.split(separator: ",")
-            guard parts.count >= 3,
-                  let time = Double(parts[0]), time.isFinite else { continue }
-            let rawMode = Int(parts[1]) ?? 1
-            let mode: DanmakuMode = rawMode == 4 ? .bottom : (rawMode == 5 ? .top : .scroll)
-            let color = UInt32(parts[2]) ?? 0xFFFFFF
-            let cid = "\(row["cid"] ?? idx)"
-            out.append(DanmakuComment(id: "\(source):\(cid):\(idx)", time: time, mode: mode, colorHex: color, text: text, source: source))
+    }
+
+    private func parseDandanplayCommentsJSON(data: Data, source: String) throws -> CommentResult {
+        let decoder = JSONDecoder()
+        decoder.userInfo[DandanPayload.sourceKey] = source
+        do {
+            return try decoder.decode(DandanPayload.self, from: data).result
+        } catch is DecodingError {
+            throw NSError(domain: "DanmakuService", code: 4, userInfo: [NSLocalizedDescriptionKey: "弹幕 JSON 格式无效或缺少 comments 字段"])
         }
-        return out.sorted { $0.time < $1.time }
     }
 
     private func stripHTMLTags(_ s: String) -> String {
@@ -1150,6 +1187,8 @@ private final class BilibiliXMLParser: NSObject, XMLParserDelegate {
 
     private var depth = 0
     private(set) var closedRoot = false
+    private var budget = DanmakuService.CommentBudget()
+    private(set) var budgetReached = false
     private var currentP: String?
     private var currentText: String = ""
     private var counter: Int = 0
@@ -1200,14 +1239,20 @@ private final class BilibiliXMLParser: NSObject, XMLParserDelegate {
         }
         let color = UInt32(parts[3]) ?? 0xFFFFFF
         counter += 1
-        comments.append(DanmakuComment(
+        let comment = DanmakuComment(
             id: "\(source):\(counter)",
             time: time,
             mode: mode,
             colorHex: color,
             text: text,
             source: source
-        ))
+        )
+        guard budget.accept(comment) else {
+            budgetReached = true
+            parser.abortParsing()
+            return
+        }
+        comments.append(comment)
     }
 }
 

@@ -83,20 +83,28 @@ enum SystemProxyDetector {
         url?.scheme?.lowercased() == "http" && !isLoopback(url?.host ?? "")
     }
 
-    static func isLocalOrPrivateHost(_ host: String) -> Bool {
+    // Unspecified and multicast destinations bypass the proxy but must not
+    // gain the same HTTP port-change exception as a home media server.
+    static func isLocalOrPrivateHost(_ host: String, unicastOnly: Bool = false) -> Bool {
         let name = normalized(host)
+        guard !name.isEmpty, !name.contains(where: { $0.isWhitespace }) else { return false }
         if isLoopback(name) || isLANHost(name) || name.hasSuffix(".localhost") { return true }
-        guard let bytes = address(name) else { return !name.contains(".") && !name.contains(":") }
+        guard let bytes = address(name) else {
+            return !name.hasPrefix("-") && !name.hasSuffix("-") &&
+                name.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" }
+        }
         if bytes.count == 4 {
-            return bytes[0] == 0 || bytes[0] >= 224 || (bytes[0] == 100 && (64...127).contains(bytes[1]))
+            if bytes[0] == 0 || bytes[0] >= 224 { return !unicastOnly }
+            return (bytes[0] == 100 && (64...127).contains(bytes[1]))
                 || (bytes[0] == 169 && bytes[1] == 254) || isLANHost(bytes.map(String.init).joined(separator: "."))
         }
-        return bytes[0] == 0xff || bytes[0] & 0xfe == 0xfc || (bytes[0] == 0xfe && bytes[1] & 0xc0 == 0x80)
-            || bytes.allSatisfy { $0 == 0 }
+        if bytes[0] == 0xff || bytes.allSatisfy({ $0 == 0 }) { return !unicastOnly }
+        return bytes[0] & 0xfe == 0xfc || (bytes[0] == 0xfe && bytes[1] & 0xc0 == 0x80)
     }
 
     static func bypassesProxy(_ url: URL, exceptions: [String]? = nil) -> Bool {
         let host = normalized(url.host ?? "")
+        guard !host.isEmpty else { return false }
         if isLocalOrPrivateHost(host) { return true }
         let rules = exceptions ?? {
             let env = ProcessInfo.processInfo.environment
@@ -386,8 +394,9 @@ enum StreamResolver {
         defer { session.finishTasksAndInvalidate() }
 
         do {
-            let (_, response) = try await session.data(for: req)
-            if let http = response as? HTTPURLResponse,
+            let policy = OriginPolicy(url, allowSelfSigned: false, allowsPublicRedirect: true)
+            let (_, response) = try await session.data(for: req, delegate: policy)
+            if let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
                let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased() {
                 return contentType.contains("text/html") || contentType.contains("application/xhtml")
             }
@@ -433,6 +442,9 @@ enum StreamResolver {
         var env = ProcessInfo.processInfo.environment
         let existingPath = env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:\(existingPath)"
+        for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
+            env.removeValue(forKey: key)
+        }
         if let proxy, !proxy.isEmpty {
             env["HTTP_PROXY"] = proxy
             env["HTTPS_PROXY"] = proxy

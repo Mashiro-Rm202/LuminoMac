@@ -212,7 +212,7 @@ struct EpisodeTestButton: PrimitiveButtonStyle {
         }
     }
 
-    @MainActor private static func checkWindow(_ stream: URL, hdr: URL, live: Bool = false) async throws {
+    @MainActor private static func checkWindow(_ stream: URL, hdr: URL, live: Bool = false, replay: Bool = false) async throws {
         _ = NSApplication.shared
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("lumino-window-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -230,7 +230,7 @@ struct EpisodeTestButton: PrimitiveButtonStyle {
         } else {
             store.activePlayback = PlaybackRequest(title: "Window test", seriesTitle: nil, seasonNumber: nil,
                 episodeNumber: nil, streamURL: stream, headers: [:], allowInsecureTLS: false,
-                startPosition: 0, durationHint: 0, isLocal: false, isLive: live, localFilePath: nil, server: nil,
+                startPosition: 0, durationHint: 0, isLocal: replay, isLive: live, localFilePath: replay ? stream.path : nil, server: nil,
                 embyItem: nil, mediaSourceId: nil, externalSubtitles: [], playlist: [], currentIndex: 0)
         }
         let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 860, height: 520),
@@ -270,6 +270,34 @@ struct EpisodeTestButton: PrimitiveButtonStyle {
                 return host.bounds.size == size && host.metalLayer.drawableSize == target && output == target
             }
             print("PASS window", size, "VO", await player.outputPixelSize(), player.isPaused ? "paused" : "playing")
+        }
+        if replay {
+            try await waitFor("keep-open EOF") { player.isAtEOF && player.hasLoadedFile }
+            let seeks = player.observedSeekCount
+            NSApp.sendEvent(key(49))
+            try await waitFor("replay retained file") {
+                player.observedSeekCount > seeks && player.pendingPosition == nil && !player.isAtEOF && player.timePos > 0
+            }
+            try await waitFor("second retained EOF") { player.isAtEOF && player.hasLoadedFile }
+            let previous = player.observedSeekCount
+            NSApp.sendEvent(key(49))
+            NSApp.sendEvent(key(49))
+            try await waitFor("pause during replay") {
+                player.observedSeekCount > previous && player.pendingPosition == nil &&
+                    !player.isAtEOF && player.timePos < 0.2 && player.isPaused && player.pauseIntent
+            }
+            print("PASS pause during replay preserves latest user input")
+            player.unloadOnNextEOFForTesting()
+            NSApp.sendEvent(key(49))
+            try await waitFor("END_FILE EOF") { player.fileUnloadedAtEOF && player.errorMessage == nil }
+            let epoch = player.timelineID
+            NSApp.sendEvent(key(49))
+            try await waitFor("reload after END_FILE") {
+                player.timelineID > epoch && player.hasLoadedFile && !player.isAtEOF && player.timePos > 0
+            }
+            precondition(player.errorMessage == nil && player.pendingPosition == nil && !player.isPaused)
+            print("PASS retained EOF seeks, unloaded EOF reopens local video from start")
+            return
         }
         if live {
             try await waitFor("natural live EOF") { player.isAtEOF || player.errorMessage != nil }
@@ -446,6 +474,7 @@ struct EpisodeTestButton: PrimitiveButtonStyle {
         }
 
         try await checkWindow(sdrSample, hdr: hdrSample, live: true)
+        try await checkWindow(sdrSample, hdr: hdrSample, replay: true)
 
         // 3. Test unified Metal/Vulkan gpu-next + VideoToolbox + all 4 upscaling modes + live SDR <-> HDR10 EDR switching
         weak var weakLayerHDR: LuminoMetalLayer?
