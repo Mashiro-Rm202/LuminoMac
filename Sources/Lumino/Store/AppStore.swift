@@ -350,8 +350,8 @@ final class AppStore: ObservableObject {
                 damaged = true
                 primary = nil
             }
-            // Inspect the schema even when no recovery is needed. Only open the
-            // backup's keychain item if the backup will actually supply data.
+            // Always check the schema. Only require backup credentials when
+            // restoring data from that backup.
             let backup: PersistedStore?
             do {
                 backup = try readStore(backupStoreURL)
@@ -386,8 +386,14 @@ final class AppStore: ObservableObject {
                     if primary.droppedCorruptItemCount > 0 {
                         let copy = try preserveCopy(storeURL, prefix: "store.partial")
                         if var backup, backup.missingSections.isEmpty, backup.droppedCorruptItemCount == 0 {
-                            try diskWriter.hydrate(&backup)
-                            try preserveCopy(backupStoreURL, prefix: "store.last-good")
+                            let prefix: String
+                            do {
+                                try diskWriter.hydrate(&backup)
+                                prefix = "store.last-good"
+                            } catch is CredentialError {
+                                prefix = "store.unverified-backup"
+                            }
+                            try preserveCopy(backupStoreURL, prefix: prefix)
                         }
                         storeRecoveryMessage = "已修复或跳过 \(primary.droppedCorruptItemCount) 个异常字段或条目，原件保存在 \(copy)"
                     } else {

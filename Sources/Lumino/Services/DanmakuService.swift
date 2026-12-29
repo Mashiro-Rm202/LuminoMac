@@ -1128,12 +1128,12 @@ final class DanmakuService {
     // Decode rows on demand instead of materializing the whole comments array
     // as Foundation dictionaries before applying the display budget.
     private struct DandanPayload: Decodable {
-        static let sourceKey = CodingUserInfoKey(rawValue: "commentSource")!
+        static let sourceKey = CodingUserInfoKey(rawValue: "commentSource")
         private enum Key: String, CodingKey { case comments, p, m, cid }
         let result: CommentResult
 
         init(from decoder: Decoder) throws {
-            let source = decoder.userInfo[Self.sourceKey] as? String ?? "local"
+            let source = Self.sourceKey.flatMap { decoder.userInfo[$0] as? String } ?? "local"
             let root = try decoder.container(keyedBy: Key.self)
             var rows = try root.nestedUnkeyedContainer(forKey: .comments)
             var budget = CommentBudget()
@@ -1163,7 +1163,7 @@ final class DanmakuService {
 
     private func parseDandanplayCommentsJSON(data: Data, source: String) throws -> CommentResult {
         let decoder = JSONDecoder()
-        decoder.userInfo[DandanPayload.sourceKey] = source
+        if let key = DandanPayload.sourceKey { decoder.userInfo[key] = source }
         do {
             return try decoder.decode(DandanPayload.self, from: data).result
         } catch is DecodingError {

@@ -1,8 +1,27 @@
 # Lumino for macOS
 
-为 Apple Silicon 设计的原生视频播放器。支持 Emby / Jellyfin、打开本地视频、网络直链和直播流。播放界面支持字幕、弹幕、HDR、Anime4K 与真人视频锐化。使用 SwiftUI、AppKit、SwiftPM 和 libmpv。
+为 Apple Silicon 设计的原生视频播放器。支持 Emby / Jellyfin、打开本地视频、网络直链和直播流。播放界面支持字幕、弹幕、HDR10 / 杜比视界（Display P3 线性 EDR）、Anime4K 超分与真人视频锐化（CAS）。使用 SwiftUI、AppKit、SwiftPM 和全量源码自编译 `libmpv`。
 
-**本仓库提供源码。** 构建脚本从公开的 MPVKit 系列仓库下载预编译组件。仓库不附播放库、应用安装包、媒体、账户或服务器。
+## 下载与安装（GitHub Releases）
+
+前往本仓库的 [Releases 页面](https://github.com/Mashiro-Rm202/LuminoMac/releases) 下载对应版本的 `Lumino-<版本>-arm64.dmg`（附 `.sha256` 校验文件及 GPLv3 完整对应源码归档 `Lumino-<版本>-Corresponding-Source.tar.gz`）。
+
+- **系统要求**：Apple Silicon（M1 / M2 / M3 / M4）Mac，macOS 14.0 及以上。内置独立播放引擎与着色器，无需安装 Homebrew 或任何运行依赖。
+- **安装方式**：打开 DMG，将 `Lumino.app` 拖入「Applications（应用程序）」文件夹。
+- **自签名首次打开提示**：本应用为个人开源分发，采用本地临时自签名（未使用 Apple Developer ID 签名与公证）。若 macOS 提示“无法验证开发者”或“已损坏，无法打开”，请先核对官方 Release 页的 SHA-256 校验值，再按以下任一方式放行：
+  - **推荐（终端一条命令清除下载隔离属性）**：
+    ```sh
+    xattr -cr /Applications/Lumino.app
+    ```
+  - **或通过系统设置**：尝试打开被拦截后，前往「系统设置 → 隐私与安全性」底部点击「仍要打开」。
+
+## 1.7.0 更新记录（构建 20）
+
+- **全量官方源码自编译精简播放引擎**：完全替代原 MPVKit 预编译 XCFramework，由 `Scripts/build_libmpv_from_source.py` 依据 26 份 SHA-256 固定官方源码包 + `libdovi` 锁定离线 Rust 依赖归档在隔离环境中离线编译为单个 `arm64` macOS 14+ `libmpv.2.dylib`（`mpv 0.42.0`、`FFmpeg n9.1`、`libplacebo 7.387.0`、`MoltenVK 1.4.2`、`glslang 16.2.0`、`libdovi 3.3.2`、`dav1d 1.5.3`、`libass 0.17.5`、`GnuTLS 3.8.11`）。
+- **依赖大幅精简**：移除 Lumino 未使用的 `uavs3d`、`LuaJIT`、`libbluray`、`OpenSSL`、`shaderc` 与 `abseil`，完整保留全部硬件解码、HDR10 / 杜比视界线性 EDR、Anime4K / CAS、ASS 字幕与 TLS 功能，零 Homebrew 运行依赖。
+- **源码级 MoltenVK 缩放集成**：将原二进制 `ld -r -alias` 适配替换为公开源码补丁 `Scripts/patches/mpv-moltenvk-context.patch`，直接集成至 `mpv` 上下文实现。
+- **完整 GPLv3 对应源码归档**：同步产出 `Lumino-1.7.0-Corresponding-Source.tar.gz`（含全部上游源码包、Rust 离线依赖包、补丁、构建证据与离线重建脚本），支持独立 DMG 公开分发。
+- **细节加固**：未核验的残缺/高版本旧备份在隔离时保留原件（`store.unverified-backup.*`）供排查；移除弹幕解码中的强制解包。
 
 ## 1.6.2 更新记录（构建 19）
 
@@ -28,25 +47,32 @@
 - 修正字幕组文件名的集号和片名识别，限制弹幕解压体积，支持管理正则屏蔽规则。清空历史和删除服务器需要确认，剪贴板只在主动粘贴时读取。
 - 默认生成内置播放库的本机应用。仅在调试时使用 `--dev-linked`，该模式依赖构建目录。
 
-## 1.5.1 更新记录（构建 16）
+## 本地从源码构建
 
-- 修复快进到片尾时可能漏掉或重复触发下一集的问题。分段读取失败后重试目标位置，定位期间暂停低速代理切换。
-- 预加载按约 10 秒码率估算，正式接播前核对文件大小与强 ETag。下一集已有较远续播点时只预取 1 MiB 文件头。服务器无法证明文件版本一致时重新读取。
-- 补全长剧分页和旧版服务器的播放信息回退。修正倍速与弹幕时钟同步、暂停后重新显示弹幕、迟到的搜索和详情请求覆盖新状态等问题。
-- 首页分批加载片库，合并相同图片请求，限制并发数和单张下载大小。更换账号后隔离观看历史，配置缺少数据区时优先保护原件。
+需要 Apple Silicon Mac、macOS 14 或更高版本、Xcode Command Line Tools（Swift 5.10+）、Python 3，以及编译期构建工具（仅用于编译阶段，成品应用不依赖 Homebrew）：
 
-## 本地构建
+```sh
+brew install meson ninja pkgconf nasm autoconf automake cmake rust cargo-c
+```
 
-需要 Apple Silicon Mac、macOS 14 或更高版本、带 Swift 5.10 或更新工具链的 Xcode Command Line Tools、Python 3 和可访问 GitHub Releases 的网络。Lumino 本身使用命令行工具构建。上游组件从源码重建可能需要其他工具。
-
-在项目根目录执行以下命令。第一次运行会校验 29 个下载包并在 `.build` 下合成播放库。
+在项目根目录执行以下命令。首次运行会按 `Scripts/source-deps.json` 下载并校验全部 26 份官方上游源码包，在 `.build/source-build` 离线编译全部静态库并链接 `.build/source-mpv-arm64/libmpv.2.dylib`，随后打包独立应用：
 
 ```sh
 unset LUMINO_MPV_DIR LUMINO_INCLUDE_DIR LUMINO_LINK_DIR
 CODESIGN_IDENTITY=- bash Scripts/bundle_app.sh --standalone "$PWD/.build/local/Lumino.app"
 ```
 
-生成的 `.build/local/Lumino.app` 使用本地临时签名。重复执行会替换该位置的同名 Lumino。单独准备依赖可用 `python3 Scripts/bundle_dylibs.py --prepare`。更换依赖或验证来源时，请使用新的源码目录和空构建缓存。
+如需从 Release 随附的 `Lumino-1.7.0-Corresponding-Source.tar.gz` **完全离线重建**：
+
+```sh
+mkdir -p LuminoMac/.build/source-build/tarballs
+cp upstream-sources/* LuminoMac/.build/source-build/tarballs/
+cd LuminoMac
+python3 Scripts/build_libmpv_from_source.py
+CODESIGN_IDENTITY=- bash Scripts/bundle_app.sh --standalone "$PWD/.build/local/Lumino.app"
+```
+
+生成的 `.build/local/Lumino.app` 使用本地临时签名。也可使用 `Scripts/package_dmg.sh` 生成压缩 DMG，或使用 `python3 Scripts/build_libmpv_from_source.py --archive-only --archive-source <out.tar.gz>` 打包完整对应源码归档。
 
 ## 使用与隐私
 
@@ -84,8 +110,8 @@ bash Scripts/check.sh --render
 
 Copyright © 2026 Lumino contributors
 
-Lumino 原创代码、适配逻辑、脚本、测试和文档按 **GNU General Public License 第 3 版或由你选择的任何以后版本**（`GPL-3.0-or-later`）提供。你可以依此再分发和修改。本软件不提供任何担保，包括适销性或特定用途适用性的默示担保。详见 [LICENSE](LICENSE)。
+Lumino 原创代码、补丁、脚本、测试和文档按 **GNU General Public License 第 3 版或由你选择的任何以后版本**（`GPL-3.0-or-later`）提供。你可以依此再分发和修改。本软件不提供任何担保，包括适销性或特定用途适用性的默示担保。详见 [LICENSE](LICENSE)。
 
 Lumino is free software. You may redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version. Lumino comes WITHOUT ANY WARRANTY, including the implied warranties of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
 
-第三方作品、引用的上游接口及许可文件保留各自条款。详见[第三方声明](THIRD_PARTY_NOTICES.md)、[29 项审计](docs/DEPENDENCY_AUDIT.md)和[原文索引](docs/LICENSE_INDEX.md)。提供源码不代表预编译 App 或 DMG 已完成分发合规检查。
+第三方作品、上游源码包及许可文件保留各自条款。详见[第三方声明](THIRD_PARTY_NOTICES.md)、[依赖审计](docs/DEPENDENCY_AUDIT.md)、[构建证据](docs/BUILD_EVIDENCE.md)和[原文索引](docs/LICENSE_INDEX.md)。

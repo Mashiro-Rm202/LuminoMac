@@ -46,7 +46,7 @@ mpv="$libs/libmpv.2.dylib"
 test -f "$mpv"
 inc_dir="$libs/include"
 if [[ ! -f "$inc_dir/mpv/client.h" ]]; then
-    inc_dir="$PWD/.build/mpvkit-arm64/include"
+    inc_dir="$PWD/.build/source-mpv-arm64/include"
 fi
 test -f "$inc_dir/mpv/client.h"
 sources=()

@@ -115,7 +115,7 @@ trap cleanup_staging EXIT
 if [[ "$STANDALONE" == true ]]; then
     echo "==> 3. Assembling STANDALONE Lumino.app bundle into staging..."
 else
-    echo "==> 3. Assembling DEV Lumino.app bundle (links unified mpvkit-arm64 libmpv) into staging..."
+    echo "==> 3. Assembling DEV Lumino.app bundle (links unified source-mpv-arm64 libmpv) into staging..."
 fi
 
 mkdir -p "$STAGING_APP/Contents/MacOS"
@@ -245,5 +245,5 @@ PYTHON
 if [[ "$STANDALONE" == true ]]; then
     echo "==> Done! Standalone app bundle ready at: $APP_OUTPUT"
 else
-    echo "==> Done! Dev app bundle (links unified mpvkit-arm64 libmpv) ready at: $APP_OUTPUT"
+    echo "==> Done! Dev app bundle (links unified source-mpv-arm64 libmpv) ready at: $APP_OUTPUT"
 fi

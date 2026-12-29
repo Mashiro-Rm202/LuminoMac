@@ -175,6 +175,9 @@ struct Regression {
             print("PASS protected partial recovery, credential mismatch, incomplete backup and explicit empty history")
 
             var stale = try JSONSerialization.jsonObject(with: mirror) as! [String: Any]
+            var damaged = stale
+            damaged["history"] = (damaged["history"] as? [Any] ?? []) + [42]
+            let partial = try JSONSerialization.data(withJSONObject: damaged)
             stale["credentialID"] = UUID().uuidString
             for bad in [try JSONSerialization.data(withJSONObject: stale), Data(modified.utf8)] {
                 try bad.write(to: backup)
@@ -183,15 +186,27 @@ struct Regression {
                 precondition(!healthy.isStoreWriteBlocked && healthy.history.first?.id == "kept")
                 precondition(healthy.servers.first?.accessToken == server.accessToken)
                 precondition(healthy.preferences.danmaku.appSecret == "fixture-secret")
+                let before = Set(try FileManager.default.contentsOfDirectory(atPath: recovery.path))
+                try partial.write(to: primary)
+                let repaired = reopen()
+                precondition(!repaired.isStoreWriteBlocked && repaired.protectsCredentials)
+                precondition(repaired.history.map(\.id) == ["kept"] && repaired.servers.first?.accessToken == server.accessToken)
+                let copies = Set(try FileManager.default.contentsOfDirectory(atPath: recovery.path)).subtracting(before)
+                precondition(copies.contains { $0.hasPrefix("store.partial.") })
+                precondition(!copies.contains { $0.hasPrefix("store.last-good.") })
+                let archived = try copies.filter { $0.hasPrefix("store.unverified-backup.") }
+                    .map { try Data(contentsOf: recovery.appendingPathComponent($0)) }
+                precondition(archived == [bad])
                 try Data("{".utf8).write(to: primary)
                 precondition(reopen().isStoreWriteBlocked)
                 try incomplete.write(to: primary)
                 precondition(reopen().isStoreWriteBlocked)
-                try bytes.write(to: primary)
-                try healthy.flushSavesSync()
+                try partial.write(to: primary)
+                try repaired.flushSavesSync()
                 let healed = try Data(contentsOf: backup)
                 let saved = try Data(contentsOf: primary)
-                precondition(healed == saved && !reopen().isStoreWriteBlocked)
+                let reloaded = reopen()
+                precondition(healed == saved && !reloaded.isStoreWriteBlocked && reloaded.history.first?.id == "kept")
             }
             try originalBytes.write(to: primary)
             try mirror.write(to: backup)

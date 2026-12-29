@@ -11,7 +11,9 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = "Scripts/source-files.txt"
 INDEX = "docs/LICENSE_INDEX.md"
-LEGAL = {"LICENSE", "THIRD_PARTY_NOTICES.md", "Scripts/mpvkit-1.1.1.json",
+LEGAL = {"LICENSE", "THIRD_PARTY_NOTICES.md", "Scripts/source-deps.json",
+         "Scripts/patches/mpv-moltenvk-context.patch",
+         "Scripts/patches/libplacebo-glslang-dirs.patch",
          INDEX, "docs/DEPENDENCY_AUDIT.md", "docs/BUILD_EVIDENCE.md", "docs/RELEASING.md"}
 
 

@@ -1,76 +1,100 @@
-# 构建与链接证据 · macOS arm64
+# 构建与链接证据 · macOS arm64（v1.7.0 全量源码自编译）
 
-2026-12-21 · [清单](../Scripts/mpvkit-1.1.1.json) · [上游 Package.swift](https://github.com/mpvkit/MPVKit/blob/1.1.1/Package.swift) · [逐项分析](DEPENDENCY_AUDIT.md)
+2026-12-29 · 配方 `lumino-source-arm64-macos14-v1` · 目标 `arm64-apple-macos14.0` · [源码清单](../Scripts/source-deps.json) · [依赖审计](DEPENDENCY_AUDIT.md)
 
-29 个 URL 与摘要逐对匹配上游。逐个读取缓存 ZIP，核验 SHA-256，按打包脚本取 macOS 框架或静态库。通用文件按 CPU 类型 0x0100000c 取 arm64，逐字节比对本地链接输入，全部相符。以下数据对应默认清单，不涵盖自定义库。
+本版本播放库 `libmpv.2.dylib` 由 `Scripts/build_libmpv_from_source.py` 在隔离前缀（`PKG_CONFIG_LIBDIR` 严格隔离，屏蔽 `/opt/homebrew` 与 `/usr/local` 依赖发现）中完全从官方上游源码包离线编译，并以 `-Wl,-force_load libmpv.a` + `-Wl,-dead_strip` + 显式 29 个静态归档白名单 + `-Wl,-exported_symbols_list`（仅导出 `_mpv_*` 公共 C API）链接生成。
 
-按 `Scripts/bundle_dylibs.py` 的链接顺序与参数添加 `-Wl,-map,<file>` 重链，统计映射表中死代码段之前有符号的唯一归档成员。Libmpv 行只统计拆分后的主库，另计改名的后端和适配对象。MoltenVK 是聚合对象。系统工具链的 libswiftCompatibility56.a 另有 8 个成员。重链与原本地动态库的 `nm -Uj` 排序结果一致，但 UUID 不同。此表提供归属线索，不证明任何待发布文件逐字节相同。发版时需对实际链接保留映射和产物摘要。
+## 最终产物与工具链指纹
 
-下载包 | ZIP SHA-256 | arm64 SHA-256 | 保留成员
----|---|---|---:
-[Libmpv](https://github.com/mpvkit/MPVKit/releases/download/1.1.1/Libmpv.xcframework.zip) | `260b538f948e077afc1516b44ae3a4849651ceb4ee501392c54108b748398305` | `df19fec420b68c4e4b0192173d16088fe7cdbbffd6e1799bc797ec5a5a94eb08` | 230
-[Libavcodec](https://github.com/mpvkit/MPVKit/releases/download/1.1.1/Libavcodec.xcframework.zip) | `e597b100ea857e45dacad62672009a6370b0964ce1c39d0af79863708934b985` | `4b4fa665a171c617ae8ecfb032ed1ca98a6d62e70d93d84116c5b2f81b7ee2a8` | 628
-[Libavdevice](https://github.com/mpvkit/MPVKit/releases/download/1.1.1/Libavdevice.xcframework.zip) | `dacf84b1f6f7254ed73913b7d5db6f4ee6bfae3a8f6b0c49480cd76db47749eb` | `aad81cbdf8ef61dcce35634c41e14c85dde4ea4108772871dc00947f4830782c` | 2
-[Libavfilter](https://github.com/mpvkit/MPVKit/releases/download/1.1.1/Libavfilter.xcframework.zip) | `aebc37aa113344c4f153614e6f54ca605343b936f56dde4caaa4179be21a5091` | `743794955380db00081336efb3dbbb63d3a818c6868b8682b8d3dad4ece573bf` | 89
-[Libavformat](https://github.com/mpvkit/MPVKit/releases/download/1.1.1/Libavformat.xcframework.zip) | `1cfb7753d4b22a6e16ad25e575a3ad1d6c8198bd853d5b91e41e356bd35551f9` | `5aa3c501b95420d3c40bfe7f5af3d06c65de3b15fe163824c86bcd5beb6ef44f` | 200
-[Libavutil](https://github.com/mpvkit/MPVKit/releases/download/1.1.1/Libavutil.xcframework.zip) | `116a9a04bd6b5ff806bf81bfbf9522d9574a22fe734f79b9091afc1ae3c41e36` | `1ea362cd780c879bde40ae6dcdec7e2a108f5d64e0a3a10c016680cb95563899` | 97
-[Libswresample](https://github.com/mpvkit/MPVKit/releases/download/1.1.1/Libswresample.xcframework.zip) | `5bce241b231e006c31abb3023082b7b7474f8201bb126dfa93fc929ddf3aaef4` | `dc42bdf2a31b0594b587481479331d61bf39f9b0ebb702fff2202918978eb57b` | 13
-[Libswscale](https://github.com/mpvkit/MPVKit/releases/download/1.1.1/Libswscale.xcframework.zip) | `d81d4604a1020d4748e348d5316b4ab94efa04dced90a20fdd82a31ec99cd197` | `b498099a2201bdec55dc93a3d3bc33ace8f9e8c3f196bac24a317d24a166a324` | 42
-[Libssl](https://github.com/mpvkit/openssl-build/releases/download/3.3.5/Libssl.xcframework.zip) | `ff5ffd43d015d7285fd37e4a3145b25cbd8d2842740bd629a711c299a20e226a` | `109bfed48343bbbb4798fac07456475aac3d146cf61c86b23405ac1eeff11050` | 0
-[Libcrypto](https://github.com/mpvkit/openssl-build/releases/download/3.3.5/Libcrypto.xcframework.zip) | `593283be2a90f7fd66f6e6ed331b2f099cf403e0926fe3b4ac09a7062b793965` | `f0d7007ccbdf2f76f3cfd5fb5540159116c2ba484cd9848a8d797a725b96a1f3` | 7
-[Libass](https://github.com/mpvkit/libass-build/releases/download/0.17.5/Libass.xcframework.zip) | `3f4c576d2818ceb4544aa2a20e1f55846511c5e706fd19adc3ea9fd842270498` | `791ea00ec4522e4c636fcb6864e6b79b8a81b25edf72904827f185c5722f2a4e` | 25
-[Libfreetype](https://github.com/mpvkit/libass-build/releases/download/0.17.5/Libfreetype.xcframework.zip) | `496ca62488530e14b1e4624d20ee2b237c0bd675cd70c19da578a5768302d02d` | `d8c9efb4beb1df2fcafd7d240ea37481b2410e2b035f95ff926689c1ab105a0e` | 28
-[Libfribidi](https://github.com/mpvkit/libass-build/releases/download/0.17.5/Libfribidi.xcframework.zip) | `bc15e097b892f2f90424e4a27ba287070cc2f98a74a4da10e6d2481d15cf5ff9` | `b8df107c9f428394b1a0973d914c981c54a5ff0b8624b5b4347957424ce067b4` | 9
-[Libharfbuzz](https://github.com/mpvkit/libass-build/releases/download/0.17.5/Libharfbuzz.xcframework.zip) | `aa8e0b9ca0387dac74e3e93c86e34d11982bb013b28022d0e6966a8427a35b2e` | `c24f4cb200af0010fc8c3e48298ce39e91747a2881f07fa0ee272d4bd99eca40` | 48
-[MoltenVK](https://github.com/mpvkit/moltenvk-build/releases/download/1.4.2/MoltenVK.xcframework.zip) | `aee189c54ad7c62bf734a3dc51eb4cfad5685d1d63b0ec519ecd1b437c332418` | `e2e863081da53fd4fa8a5a4c6896317f552184aef808753c4b1129e8ff0f0182` | 1
-[Libshaderc_combined](https://github.com/mpvkit/libshaderc-build/releases/download/2025.5.0/Libshaderc_combined.xcframework.zip) | `758047b615708575b580eb960a2d083f760a29dc462d6eaa360416c946ce433b` | `444fb820cb06815f9f7d1fbf1da3d77be431b9d3f9bde815e6a3e828bc93f9a9` | 214
-[lcms2](https://github.com/mpvkit/lcms2-build/releases/download/2.17.0/lcms2.xcframework.zip) | `dc0dce0606f6ab6841a8ec5a6bd4448e2f3ef00661a050460f806c9393dc6982` | `e02e0775a668731a3500f23388bc13842e93e5611f2d25d9a66796c8080b4e80` | 21
-[Libplacebo](https://github.com/mpvkit/libplacebo-build/releases/download/7.387.0/Libplacebo.xcframework.zip) | `91ac15e77a4c26e69234c0f5e6c727a900c157fdcb62504eb8ec2f800dde627f` | `8e50d9f46b2740e0538c74411decc97595d776435f5d6a14cded2d59afb21a91` | 54
-[Libdovi](https://github.com/mpvkit/libdovi-build/releases/download/3.3.2/Libdovi.xcframework.zip) | `e693e239808350868e79c5448ef9f02e2716bc822dd8632a41a368a1eae5ca7d` | `6b0ed619524edcbf10a658b3dd848171bcd37d97200acc0e365a8013f354b42b` | 67
-[Libunibreak](https://github.com/mpvkit/libass-build/releases/download/0.17.5/Libunibreak.xcframework.zip) | `940d9833cf4477d0a260d9f2b4066125bc0ff7bbc111ac3c90e774765b77a559` | `ed1af1c5399d6b2a90f56faf8c36cef8978a8199b53a6cfce9943ee218003274` | 5
-[gmp](https://github.com/mpvkit/gnutls-build/releases/download/3.8.11/gmp.xcframework.zip) | `ad33c7a08f4cdcb9924c8f0e6d9a054dad33d7794b97667bf8b6fb2b236ae585` | `8778fb305faea681ebd1f84b219585cdde95f15b0fa6a750d045a5de59481913` | 216
-[nettle](https://github.com/mpvkit/gnutls-build/releases/download/3.8.11/nettle.xcframework.zip) | `0fdf3ebf8bd7b8bc8eee837cf27261cb4c52ae520b6576a2f468656aa1691e02` | `22ac5c4175cf9c47781eee64aab2aec6310ae16af1b0eee311674482f59a2376` | 135
-[hogweed](https://github.com/mpvkit/gnutls-build/releases/download/3.8.11/hogweed.xcframework.zip) | `25727c9fa67287fa0a4f4722f88bb8be669b23cd7e837e2d00870eb8a25d3f27` | `ba6e779233d2fa5892c3398b32b03b05995f9fad0a1eaf9d6c951204b53f0760` | 104
-[gnutls](https://github.com/mpvkit/gnutls-build/releases/download/3.8.11/gnutls.xcframework.zip) | `3dbec5809339189bf9679e218c6cff387ebf8fb72745927835afc2678f5c9f4d` | `1a9e3ffd69ae212999a7cf470d5089d67e6ffcd27a9497a8fc86c64dff4f4bf9` | 298
-[Libdav1d](https://github.com/mpvkit/libdav1d-build/releases/download/1.5.3/Libdav1d.xcframework.zip) | `d1a32ae6a1f0193e9f05c44c9176844af7f6d2a58cb33843f6f1b8dfd9224083` | `a1291be0cec200112ab87eab3aa6c7fb10a322ea173939545131628063654b51` | 51
-[Libuavs3d](https://github.com/mpvkit/libuavs3d-build/releases/download/1.2.1-fix/Libuavs3d.xcframework.zip) | `bd5256081486d16c51c868d755bf70266c424b54c895269580de44ec6707f789` | `f43ca6e157bdc4e40adf503f346dfeaf655fcf0674fd73e3e223da508428ee05` | 25
-[Libuchardet](https://github.com/mpvkit/libuchardet-build/releases/download/0.0.8/Libuchardet.xcframework.zip) | `ea4f548a230a755e059144657cc9e2ff563c1cdeae03974c38f8b6e1a40303fb` | `a95f68c7d475f597d1a370902702751fc13c55392fdb7ac9b5f7d562b1679350` | 50
-[Libbluray](https://github.com/mpvkit/libbluray-build/releases/download/1.4.0/Libbluray.xcframework.zip) | `bc037d34e2b0b5ab7f202fb371f5fb298136cc66fdf406c2172185d06f53f18d` | `08655930799ba71e343ecf35b19958faa19acc28130356c909782514c1b12374` | 57
-[Libluajit](https://github.com/mpvkit/libluajit-build/releases/download/2.1.0-fix/Libluajit.xcframework.zip) | `3a171ef1627fb88260893dc452f989bd93dd8510814771ba3aff7753470d3f3e` | `c1c1f9a2118049eaa2216ad2aaf77e5d1e205fe1dcaae7ac2eb966c5f11434a8` | 67
-
-## 取得构建配方
-
-对应公开标签的源代码包。SHA-256 记录本次取样的压缩字节，托管平台重新压缩可能改变它。逐项分析的配方指向各仓库的 Sources/BuildScripts/XCFrameworkBuild/main.swift。发布时还需归档公共构建脚本、补丁、提交、子模块、工具链以及实际流水线日志。
-
-标签 | 配方归档 SHA-256
+项目 | 值
 ---|---
-[MPVKit 1.1.1](https://codeload.github.com/mpvkit/MPVKit/tar.gz/refs/tags/1.1.1) | `48697a01c55a73ad9dabf1c49d4237b57bc1a95a60d4991de52c986b4b72db2e`
-[gnutls-build 3.8.11](https://codeload.github.com/mpvkit/gnutls-build/tar.gz/refs/tags/3.8.11) | `f15b4e8e624dccbd8a624b42a5f7975beb16bcde8253a48512cb4ac637a42757`
-[lcms2-build 2.17.0](https://codeload.github.com/mpvkit/lcms2-build/tar.gz/refs/tags/2.17.0) | `b27aa905f24f23b319ab5671149b9c49eb722efce72b55d2db883d299204a198`
-[libass-build 0.17.5](https://codeload.github.com/mpvkit/libass-build/tar.gz/refs/tags/0.17.5) | `442fa17cd6999c7627c330ef44d1b7f2d121baaf9cb0d5e912c1bbbca6ca9792`
-[libbluray-build 1.4.0](https://codeload.github.com/mpvkit/libbluray-build/tar.gz/refs/tags/1.4.0) | `5b11e1cedd694854f7694eba0afbca946b1a1e33e76329620291cc9013d5f7ce`
-[libdav1d-build 1.5.3](https://codeload.github.com/mpvkit/libdav1d-build/tar.gz/refs/tags/1.5.3) | `152e792b38f4f0d4115a6994e6872d518c8cb7181a386d0fb635fa2b3884f603`
-[libdovi-build 3.3.2](https://codeload.github.com/mpvkit/libdovi-build/tar.gz/refs/tags/3.3.2) | `db04d1c03c697029d47481fc1d7451e695661e35d8ce76aadd10e8cc8cd70010`
-[libluajit-build 2.1.0-fix](https://codeload.github.com/mpvkit/libluajit-build/tar.gz/refs/tags/2.1.0-fix) | `70a367fadb608fce344aad073000369087e2efc8dea72edc7457f8fecea2208b`
-[libplacebo-build 7.387.0](https://codeload.github.com/mpvkit/libplacebo-build/tar.gz/refs/tags/7.387.0) | `5aa4ba4af2cd0aa0b4dd2d0d5bbea63215c686b1bf88fc14215675a0ff5c83df`
-[libshaderc-build 2025.5.0](https://codeload.github.com/mpvkit/libshaderc-build/tar.gz/refs/tags/2025.5.0) | `454d83bc4b878b00b9b1d17418b787311d81cb0dc7acd18d62601be892593189`
-[libuavs3d-build 1.2.1-fix](https://codeload.github.com/mpvkit/libuavs3d-build/tar.gz/refs/tags/1.2.1-fix) | `b57f603167d727ea81ecd4a6e6ddac8665f6ed94325e14e715ad8b67677bb146`
-[libuchardet-build 0.0.8](https://codeload.github.com/mpvkit/libuchardet-build/tar.gz/refs/tags/0.0.8) | `85072c2763ec7fdddff4c971d6045d5e9863382447e86ef6b8d505fc0ab21ef4`
-[moltenvk-build 1.4.2](https://codeload.github.com/mpvkit/moltenvk-build/tar.gz/refs/tags/1.4.2) | `9e090713349eb65e0ac61b37260f1ff174940670ee54474795e0ef4e2ce3f01b`
-[openssl-build 3.3.5](https://codeload.github.com/mpvkit/openssl-build/tar.gz/refs/tags/3.3.5) | `84152658ec471ce859399e576b9819122583a45eb943208af119913ad0c1f80b`
+产物文件 | `libmpv.2.dylib`（`36,908,240` 字节 / `35.20 MiB`）
+产物 SHA-256 | `03823a8dd3a2b930c98d4e4e7a2dca5110b2e4e99c9843b5c0db9454b2750181`
+架构与最低系统 | `arm64` · `minos 14.0` · `25` 个 Apple 系统动态库 · 零外部路径引用
+运行时探针 | `mpv-version = mpv v0.42.0` · `ffmpeg-version = n9.1` · GnuTLS 默认根证书 `/etc/ssl/cert.pem`
+构建主机与 SDK | Apple Silicon (`arm64`) · `MacOSX26.5.sdk`
+C/C++/ObjC 编译器 | `Apple clang version 21.0.0 (clang-2100.4.1.1)`
+构建工具 | `meson 1.13.1` · `ninja 1.13.2` · `cmake 4.5.1` · `pkgconf 3.0.11` · `rustc 1.101.0` · `cargo-c 0.10.28`
+`libdovi` 离线依赖包 | `libdovi-3.3.2-vendor.tar.gz` · SHA-256 `3453d2258ffea96febea1bb1c137610c65c5d03bf96c01f4aca8cfa18b2942c1`
 
-## 归档内的配置字符串
+## 26 份上游源码包校验值
 
-从 arm64 静态库用 `strings -a` 读取。去除构建机用户目录及其子路径。七个 FFmpeg 库的配置字符串相符，分别声明 `LGPL version 3 or later`。
+组件 | 版本 | 源码包文件名 | SHA-256
+---|---|---|---
+`gmp` | `6.3.0` | `gmp-6.3.0.tar.xz` | `a3c2b80201b89e68616f4ad30bc66aee4927c3ce50e33929ca819d5c43538898`
+`nettle` | `3.10` | `nettle-3.10.tar.gz` | `b4c518adb174e484cb4acea54118f02380c7133771e7e9beb98a0787194ee47c`
+`gnutls` | `3.8.11` | `gnutls-3.8.11.tar.xz` | `91bd23c4a86ebc6152e81303d20cf6ceaeb97bc8f84266d0faec6e29f17baa20`
+`libunibreak` | `6.1` | `libunibreak-6.1.tar.gz` | `cc4de0099cf7ff05005ceabff4afed4c582a736abc38033e70fdac86335ce93f`
+`freetype` | `2.14.3` | `freetype-2.14.3.tar.xz` | `36bc4f1cc413335368ee656c42afca65c5a3987e8768cc28cf11ba775e785a5f`
+`fribidi` | `1.0.16` | `fribidi-1.0.16.tar.xz` | `1b1cde5b235d40479e91be2f0e88a309e3214c8ab470ec8a2744d82a5a9ea05c`
+`harfbuzz` | `14.2.0` | `harfbuzz-14.2.0.tar.xz` | `94017020f96d025bb66ae91574e4cf334bcad23e8175a8a40565b3721bc2eaff`
+`libass` | `0.17.5` | `libass-0.17.5.tar.xz` | `2dca25c0e0c837ddf00b52011b3f82cac1e4ddd3ad018227806b0c2288864acc`
+`uchardet` | `0.0.8` | `uchardet-0.0.8.tar.xz` | `e97a60cfc00a1c147a674b097bb1422abd9fa78a2d9ce3f3fdcc2e78a34ac5f0`
+`lcms2` | `2.17` | `lcms2-2.17.tar.gz` | `d11af569e42a1baa1650d20ad61d12e41af4fead4aa7964a01f93b08b53ab074`
+`dav1d` | `1.5.3` | `dav1d-1.5.3.tar.bz2` | `e099f53253f6c247580c554d53a13f1040638f2066edc3c740e4c2f15174ce22`
+`libdovi` | `3.3.2` | `dovi_tool-libdovi-3.3.2.tar.gz` | `8ccb1922d7dbb57bc4f2c15c10b90c462f7a5f292efe317c116db923728dd3f1`
+`Vulkan-Headers` | `e3b1eec` | `Vulkan-Headers-e3b1eec.tar.gz` | `f492279345cbc10708b64fcd432b3ff6c8246a5837c4db2b649abba00cf82208`
+`SPIRV-Headers` | `29981f6` | `SPIRV-Headers-29981f6.tar.gz` | `232899f1ad4104fb5bc377b94596c7621575eee62ad9a9e8f929b63a7dd8a7ad`
+`SPIRV-Tools` | `0d6fd73` | `SPIRV-Tools-0d6fd73.tar.gz` | `20219c0962dffb0d7644bb3116a5923cfcf0526a569baa0b2a17343dd2fa6e5d`
+`SPIRV-Cross` | `6c09849` | `SPIRV-Cross-6c09849.tar.gz` | `b81b9956289950570953738e666a031ca32ff64e4fc925eba89f227c42109518`
+`cereal` | `a56bad8` | `cereal-a56bad8.tar.gz` | `12e10fb541270632f6683286ce8c7e8c321fe4addb53fa91ed498b95c1758f93`
+`MoltenVK` | `1.4.2` | `MoltenVK-1.4.2.tar.gz` | `6864db532f1dbbdb621a8d0ec13f24edae318fd9269dd3dd0cdff791334bb1cb`
+`glslang` | `16.2.0` | `glslang-16.2.0.tar.gz` | `01985335785c97906a91afe3cb5ee015997696181ec6c125bab5555602ba08e2`
+`fast_float` | `97b54ca` | `fast_float-97b54ca.tar.gz` | `2b132274539286e41f37857cac22aa8441d21bd86d55de825a3342b149f66801`
+`jinja` | `1520688` | `jinja-1520688.tar.gz` | `b88a20dcc2e34072fcf4159325bc6c34cd4b29a81a8b83d15d2f28ba561da296`
+`markupsafe` | `297fc8e` | `markupsafe-297fc8e.tar.gz` | `da7c010c9c81a66ac73036558c1fcb6212b50482f43211cd1254035b94f82414`
+`libplacebo-Vulkan-Headers` | `74d8a6c` | `libplacebo-Vulkan-Headers-74d8a6c.tar.gz` | `75967a8288ff16044a86d1af462b96d2e75c435937efb75f2bb4102ab0382f29`
+`libplacebo` | `7.387.0` | `libplacebo-7.387.0.tar.gz` | `f9e62d3774a9c4cfd198ec3abaa88294aaade2e31c04d5ab02bcf4abc98b1df5`
+`ffmpeg` | `n9.1` | `ffmpeg-n9.1.tar.gz` | `0ac7c9b9806b58eda00a528dcba316a2f33d291d949438900efa811d04b051bd`
+`mpv` | `0.42.0` | `mpv-0.42.0.tar.gz` | `bcfebbfa2b65a6d88dc97ea18117831072373e38b5785a2afb874ed4df5070dd`
 
-### mpv
+## 链接映射保留成员统计（`libmpv.link.map`）
+
+从 `-Wl,-map` 统计最终进入 `libmpv.2.dylib` 的唯一静态归档对象成员数（共 27 个非空归档，完整映射文件与全部生成 `config.h` 均随附于对应源码包 `build-evidence/` 目录）：
+
+静态归档 | 保留成员 | 静态归档 | 保留成员
+---|---:|---|---:
+`libavcodec.a` | 925 | `libdav1d.a` | 58
+`libavformat.a` | 428 | `libharfbuzz.a` | 52
+`libavfilter.a` | 426 | `libMoltenVK.a` | 51
+`libgnutls.a` | 298 | `libuchardet.a` | 50
+`libmpv.a` | 220 | `libplacebo.a` | 46
+`libgmp.a` | 203 | `libglslang.a` | 35
+`libnettle.a` | 135 | `libswscale.a` | 35
+`libhogweed.a` | 104 | `libdovi.a` | 32
+`libavutil.a` | 97 | `libfreetype.a` | 27
+`libass.a` | 25 | `liblcms2.a` | 21
+`libSPIRV-Tools.a` | 18 | `libswresample.a` | 12
+`libfribidi.a` | 9 | `libSPIRVCross.a` | 7
+`libunibreak.a` | 5 | `libavdevice.a` | 2
+`libglslang-default-resource-limits.a` | 1 | |
+
+## 核心构建配置摘要
+
+### mpv 0.42.0（`mpv/config.h` 实测）
 
 ```text
--Dlibmpv=true -Dgl=enabled -Dplain-gl=enabled -Diconv=enabled -Duchardet=enabled -Dvulkan=enabled -Dmoltenvk=enabled -Djavascript=disabled -Dzimg=disabled -Djpeg=disabled -Dvapoursynth=disabled -Drubberband=disabled -Dlibcurl=disabled -Dgpl=false -Dlibbluray=enabled '-Dswift-flags=-sdk /Applications/Xcode_16.4.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX15.5.sdk -target arm64-apple-macos12.0' -Dcocoa=enabled -Dcoreaudio=enabled -Davfoundation=enabled -Dgl-cocoa=enabled -Dvideotoolbox-gl=enabled -Dvideotoolbox-pl=enabled -Dlua=luajit --cross-file=<build-path>
+-Dlibmpv=true -Dcplayer=false -Dgpl=false
+-Dvulkan=enabled -Dmoltenvk=enabled -Dvideotoolbox-pl=enabled
+-Dcoreaudio=enabled -Davfoundation=enabled -Duchardet=enabled -Diconv=enabled -Dlcms2=enabled
+-Dlua=disabled -Dlibbluray=disabled -Djavascript=disabled -Drubberband=disabled
+-Dzimg=disabled -Djpeg=disabled -Dvapoursynth=disabled -Dlibarchive=disabled
+-Dgl=disabled -Dcocoa=disabled -Dswift-build=disabled
 ```
 
-### FFmpeg
+实测宏：`HAVE_GPL=0`、`HAVE_LUA=0`、`HAVE_LIBBLURAY=0`、`HAVE_MOLTENVK=1`、`HAVE_VULKAN=1`、`HAVE_VIDEOTOOLBOX_PL=1`、`HAVE_COREAUDIO=1`、`HAVE_AVFOUNDATION=1`、`HAVE_UCHARDET=1`、`HAVE_LCMS2=1`。
+
+### FFmpeg n9.1（`ffmpeg/config.h` 实测）
 
 ```text
---prefix=<build-path> --disable-armv5te --disable-armv6 --disable-armv6t2 --disable-bzlib --disable-gray --disable-iconv --disable-linux-perf --disable-shared --disable-small --disable-symver --disable-xlib --enable-cross-compile --enable-libxml2 --enable-optimizations --enable-pic --enable-runtime-cpudetect --enable-static --enable-thumb --enable-version3 --pkg-config-flags=--static --disable-doc --disable-htmlpages --disable-manpages --disable-podpages --disable-txtpages --enable-avcodec --enable-avformat --enable-avutil --enable-network --enable-swresample --enable-swscale --disable-devices --disable-outdevs --disable-indevs --disable-amf --disable-d3d11va --disable-d3d12va --disable-dxva2 --disable-vaapi --disable-vdpau --disable-muxers --enable-muxer=flac --enable-muxer=dash --enable-muxer=hevc --enable-muxer=m4v --enable-muxer=matroska --enable-muxer=mov --enable-muxer=mp4 --enable-muxer=mpegts --enable-muxer='webm*' --disable-encoders --enable-encoder=aac --enable-encoder=alac --enable-encoder=flac --enable-encoder='pcm*' --enable-encoder=movtext --enable-encoder=mpeg4 --enable-encoder=h264_videotoolbox --enable-encoder=hevc_videotoolbox --enable-encoder=prores --enable-encoder=prores_videotoolbox --enable-protocols --disable-demuxers --enable-demuxer=aac --enable-demuxer=ac3 --enable-demuxer=aiff --enable-demuxer=amr --enable-demuxer=ape --enable-demuxer=asf --enable-demuxer=ass --enable-demuxer=av1 --enable-demuxer=avi --enable-demuxer=caf --enable-demuxer=concat --enable-demuxer=dash --enable-demuxer=data --enable-demuxer=dv --enable-demuxer=eac3 --enable-demuxer=flac --enable-demuxer=flv --enable-demuxer=h264 --enable-demuxer=hevc --enable-demuxer=hls --enable-demuxer=live_flv --enable-demuxer=loas --enable-demuxer=m4v --enable-demuxer=matroska --enable-demuxer=mov --enable-demuxer=mp3 --enable-demuxer='mpeg*' --enable-demuxer=ogg --enable-demuxer=rm --enable-demuxer=rtsp --enable-demuxer=rtp --enable-demuxer=srt --enable-demuxer=webvtt --enable-demuxer=vc1 --enable-demuxer=wav --enable-demuxer=webm_dash_manifest --enable-bsfs --disable-decoders --enable-decoder=av1 --enable-decoder=dca --enable-decoder=dxv --enable-decoder=ffv1 --enable-decoder=ffvhuff --enable-decoder=flv --enable-decoder=h263 --enable-decoder=h263i --enable-decoder=h263p --enable-decoder=h264 --enable-decoder=hap --enable-decoder=hevc --enable-decoder=huffyuv --enable-decoder=indeo5 --enable-decoder=mjpeg --enable-decoder=mjpegb --enable-decoder='mpeg*' --enable-decoder=mts2 --enable-decoder=prores --enable-decoder=mpeg4 --enable-decoder=mpegvideo --enable-decoder=rv10 --enable-decoder=rv20 --enable-decoder=rv30 --enable-decoder=rv40 --enable-decoder=snow --enable-decoder=svq3 --enable-decoder=tscc --enable-decoder=txd --enable-decoder=wmv1 --enable-decoder=wmv2 --enable-decoder=wmv3 --enable-decoder=vc1 --enable-decoder=vp6 --enable-decoder=vp6a --enable-decoder=vp6f --enable-decoder=vp7 --enable-decoder=vp8 --enable-decoder=vp9 --enable-decoder='aac*' --enable-decoder='ac3*' --enable-decoder='adpcm*' --enable-decoder='alac*' --enable-decoder='amr*' --enable-decoder=ape --enable-decoder=cook --enable-decoder=dca --enable-decoder=dolby_e --enable-decoder='eac3*' --enable-decoder=flac --enable-decoder='mp1*' --enable-decoder='mp2*' --enable-decoder='mp3*' --enable-decoder=opus --enable-decoder='pcm*' --enable-decoder=truehd --enable-decoder=tta --enable-decoder=vorbis --enable-decoder='wma*' --enable-decoder=ass --enable-decoder=ccaption --enable-decoder=dvbsub --enable-decoder=dvdsub --enable-decoder=mpl2 --enable-decoder=movtext --enable-decoder=pgssub --enable-decoder=srt --enable-decoder=ssa --enable-decoder=subrip --enable-decoder=xsub --enable-decoder=webvtt --disable-filters --enable-filter=aformat --enable-filter=amix --enable-filter=anull --enable-filter=aresample --enable-filter=areverse --enable-filter=asetrate --enable-filter=atempo --enable-filter=atrim --enable-filter=bwdif --enable-filter=delogo --enable-filter=equalizer --enable-filter=estdif --enable-filter=firequalizer --enable-filter=format --enable-filter=fps --enable-filter=hflip --enable-filter=hwdownload --enable-filter=hwmap --enable-filter=hwupload --enable-filter=idet --enable-filter=lenscorrection --enable-filter='lut*' --enable-filter=negate --enable-filter=null --enable-filter=overlay --enable-filter=palettegen --enable-filter=paletteuse --enable-filter=pan --enable-filter=rotate --enable-filter=scale --enable-filter=setpts --enable-filter=superequalizer --enable-filter=transpose --enable-filter=trim --enable-filter=vflip --enable-filter=volume --enable-filter=w3fdif --enable-filter=yadif --enable-filter=avgblur_vulkan --enable-filter=blend_vulkan --enable-filter=bwdif_vulkan --enable-filter=chromaber_vulkan --enable-filter=flip_vulkan --enable-filter=gblur_vulkan --enable-filter=hflip_vulkan --enable-filter=nlmeans_vulkan --enable-filter=overlay_vulkan --enable-filter=vflip_vulkan --enable-filter=xfade_vulkan --disable-debug --enable-stripping --enable-optimizations --disable-large-tests --ignore-tests=TESTS --arch=aarch64 --target-os=darwin --enable-neon --enable-asm --enable-ffplay --enable-sdl2 --enable-decoder=rawvideo --enable-filter=color --enable-filter=lut --enable-filter=testsrc --disable-libcurl --enable-gmp --enable-gnutls --enable-libfreetype --enable-libharfbuzz --enable-libfribidi --enable-libass --enable-filter=ass --enable-filter=subtitles --enable-vulkan --enable-lcms2 --enable-libplacebo --enable-filter=libplacebo --enable-libdav1d --enable-decoder=libdav1d --enable-libuavs3d --enable-decoder=libuavs3d
+--arch=arm64 --target-os=darwin --enable-static --disable-shared --enable-pic
+--enable-optimizations --enable-neon --enable-asm
+--enable-version3 --disable-gpl --disable-nonfree
+--disable-programs --disable-doc --disable-debug --enable-stripping
+--disable-devices --disable-outdevs --disable-indevs --disable-encoders --disable-muxers
+--enable-network --enable-videotoolbox --enable-libxml2 --enable-zlib --enable-bzlib --enable-iconv
+--enable-gmp --enable-gnutls --enable-libdav1d --enable-libass --enable-lcms2
+--enable-vulkan --enable-libplacebo --disable-openssl --disable-coreimage
 ```
+
+实测宏：`CONFIG_GPL=0`、`CONFIG_NONFREE=0`、`CONFIG_VERSION3=1`、`CONFIG_OPENSSL=0`、`CONFIG_GNUTLS=1`、`CONFIG_GMP=1`、`CONFIG_LIBDAV1D=1`、`CONFIG_LIBASS=1`、`CONFIG_LIBPLACEBO=1`、`CONFIG_VIDEOTOOLBOX=1`、`CONFIG_VULKAN=1`。

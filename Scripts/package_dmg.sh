@@ -61,27 +61,32 @@ MIN_OS="$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$STAGE_APP
 OS_REQ_LINE="- macOS $MIN_OS 及以上版本"
 
 cat > "${STAGE_DIR}/安装说明.txt" << EOF
-Lumino for macOS (Apple Silicon 原生独立版)
-==========================================
+Lumino for macOS ${VERSION} (Apple Silicon 原生独立版)
+======================================================
 
 系统要求：
 - Apple Silicon (M1 / M2 / M3 / M4) Mac
 ${OS_REQ_LINE}
-- 已内置全部播放解码引擎与 Anime4K 着色器，无需安装 Homebrew 或其他依赖。
+- 已内置从官方上游源码全量自编译的播放解码引擎与 Anime4K / CAS 着色器，无需安装 Homebrew 或其他依赖。
 
 安装方式：
 1. 将「Lumino.app」拖入右侧「Applications（应用程序）」文件夹即可。
 
-安全提示
-- 如 macOS 无法验证开发者或提示文件已损坏，请先核实来源和签名，勿关闭系统保护。
+首次打开提示（自签名版本）：
+本版本使用本地临时自签名（未购买 Apple Developer ID 与公证）。
+若 macOS 提示“无法验证开发者”或“已损坏，无法打开”，请确认您从官方 GitHub Release 下载并核对 SHA-256 后，按以下任一方式放行：
+- 方式一（推荐）：打开「终端」，执行：
+    xattr -cr /Applications/Lumino.app
+  然后再双击打开。
+- 方式二：双击后若被拦截，前往「系统设置 → 隐私与安全性」底部点击「仍要打开」。
 
-许可与来源
-- Lumino 原创部分按 GNU GPL 第 3 版或以后版本提供，无任何担保。
-- 播放库由 MPVKit 1.1.1 的 arm64 静态库及本项目适配代码组合构建。
-  https://github.com/mpvkit/MPVKit/releases/tag/1.1.1
-- 着色器包含 Anime4K 和基于 AMD FidelityFX CAS 的实现，保留 MIT 授权。
-- 在 Finder 中对 Lumino.app 选择“显示包内容”，查阅 Contents/Resources/Legal。
-- 公开分发时应同时提供本版本完整对应源码及重建说明，详见 Legal/docs/RELEASING.md。
+许可与完整对应源码（GPL-3.0-or-later）：
+- Lumino 原创代码、补丁、脚本与文档按 GNU GPL 第 3 版或以后版本提供，无任何担保。
+- 内置 libmpv.2.dylib 由 26 份经 SHA-256 校验的官方上游源码包 + libdovi Rust 依赖包完全从源码编译链接，不含第三方预编译二进制。
+- 着色器包含 Anime4K 和基于 AMD FidelityFX CAS 的实现，保留各自 MIT 授权。
+- 在 Finder 中对 Lumino.app 选择“显示包内容”，可查阅 Contents/Resources/Legal 下的完整许可文本、依赖审计与构建证据。
+- 本版本完整对应源码（Corresponding Source）及离线重建脚本与安装包同页免费提供：
+  https://github.com/Mashiro-Rm202/LuminoMac/releases/tag/v${VERSION}
 EOF
 
 if [[ "$STAGE_ONLY" == true ]]; then
