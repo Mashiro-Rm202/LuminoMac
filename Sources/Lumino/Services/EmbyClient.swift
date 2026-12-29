@@ -285,11 +285,11 @@ final class EmbyClient {
             req.httpBody = try JSONSerialization.data(withJSONObject: body)
         }
 
-        let route = EmbyTransport.shared.session(for: url, system: standardSession, direct: directSession)
+        let route = EmbyTransport.shared.route(for: url, system: standardSession, direct: directSession)
         let (data, resp) = try await LimitedTransfer(
             OriginPolicy(url, allowSelfSigned: allowInsecureTLS),
             limit: 32 * 1024 * 1024
-        ).fetch(req, in: route)
+        ).fetch(req, via: route)
         guard let http = resp as? HTTPURLResponse else {
             throw EmbyClientError.httpError(0, "无效的 HTTP 响应")
         }

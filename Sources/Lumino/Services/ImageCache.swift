@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import AppKit
 import ImageIO
 import CFNetwork
@@ -10,22 +11,37 @@ final class EmbyTransport: @unchecked Sendable {
     static let shared = EmbyTransport()
     private let lock = NSLock()
     private var useProxy = false
-    private var routes: [ObjectIdentifier: (String, URLSession)] = [:]
+    // A queued request may still be waiting for a slot or a disk read when
+    // proxy settings change. Retire a proxy only after its last borrower leaves.
+    final class Route: Sendable {
+        fileprivate let session: URLSession
+        private let owned: Bool
+
+        init(_ session: URLSession, owned: Bool = false) {
+            self.session = session
+            self.owned = owned
+        }
+
+        deinit {
+            if owned { session.finishTasksAndInvalidate() }
+        }
+    }
+
+    private var routes: [ObjectIdentifier: (String, Route)] = [:]
     func configure(proxy: Bool) { lock.withLock { useProxy = proxy } }
 
-    func session(for url: URL, system: URLSession, direct: URLSession) -> URLSession {
+    func route(for url: URL, system: URLSession, direct: URLSession) -> Route {
         guard lock.withLock({ useProxy }), system !== direct,
               !SystemProxyDetector.bypassesProxy(url),
               let raw = SystemProxyDetector.mpvCompatibleHTTPProxy(SystemProxyDetector.currentProxyURL())
-        else { return direct }
+        else { return Route(direct) }
         // Mirror mpv's selected HTTP endpoint for both HTTP and HTTPS requests.
         // Leave proxy authentication and HTTPS proxy negotiation to the system.
         guard let proxy = URL(string: raw), proxy.scheme?.lowercased() == "http",
-              let host = proxy.host, proxy.user == nil, proxy.password == nil else { return system }
-        let result: (session: URLSession, displaced: URLSession?) = lock.withLock {
+              let host = proxy.host, proxy.user == nil, proxy.password == nil else { return Route(system) }
+        return lock.withLock {
             let key = ObjectIdentifier(system)
-            if let cached = routes[key], cached.0 == raw { return (cached.1, nil) }
-            let previous = routes[key]?.1
+            if let cached = routes[key], cached.0 == raw { return cached.1 }
             let config = system.configuration
             let port = proxy.port ?? 80
             config.connectionProxyDictionary = [
@@ -33,12 +49,10 @@ final class EmbyTransport: @unchecked Sendable {
                 kCFNetworkProxiesHTTPPort as String: port, kCFNetworkProxiesHTTPSEnable as String: 1,
                 kCFNetworkProxiesHTTPSProxy as String: host, kCFNetworkProxiesHTTPSPort as String: port
             ]
-            let session = URLSession(configuration: config)
-            routes[key] = (raw, session)
-            return (session, previous)
+            let route = Route(URLSession(configuration: config), owned: true)
+            routes[key] = (raw, route)
+            return route
         }
-        result.displaced?.finishTasksAndInvalidate()
-        return result.session
     }
 
     static func directSession(_ system: URLSession) -> URLSession {
@@ -140,6 +154,11 @@ final class LimitedTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendab
     init(_ policy: OriginPolicy, limit: Int = LimitedTransfer.maximumBytes) {
         self.policy = policy
         self.limit = limit
+    }
+
+    func fetch(_ request: URLRequest, via route: EmbyTransport.Route) async throws -> (Data, URLResponse) {
+        defer { withExtendedLifetime(route) {} }
+        return try await fetch(request, in: route.session)
     }
 
     func fetch(_ request: URLRequest, in session: URLSession) async throws -> (Data, URLResponse) {
@@ -271,12 +290,12 @@ final class LuminoImageCache: @unchecked Sendable {
         allowInsecureTLS: Bool = false,
         maxPixelSize: Int = 960
     ) async -> NSImage? {
-        let memKey = "\(url.absoluteString)|\(maxPixelSize)"
+        let fileName = Self.resourceKey(url, headers: headers, insecure: allowInsecureTLS)
+        let memKey = "\(fileName)|\(maxPixelSize)"
         let (startGeneration, memoryHit) = lock.withLock {
             (cacheGeneration, memoryCache.object(forKey: memKey as NSString))
         }
         if let memoryHit { return memoryHit }
-        let fileName = Self.hashKey(url.absoluteString)
         let diskURL = diskDirectory.appendingPathComponent(fileName)
 
         let flight: Flight? = lock.withLock {
@@ -287,7 +306,6 @@ final class LuminoImageCache: @unchecked Sendable {
             }
             let gen = startGeneration
             let flightID = UUID()
-            let session = EmbyTransport.shared.session(for: url, system: standardSession, direct: directSession)
             let task = Task<NSImage?, Never> { [weak self] in
                 defer {
                     self?.removeInFlight(key: memKey, id: flightID)
@@ -306,8 +324,9 @@ final class LuminoImageCache: @unchecked Sendable {
                 for (k, v) in headers {
                     req.setValue(v, forHTTPHeaderField: k)
                 }
+                let route = EmbyTransport.shared.route(for: url, system: self.standardSession, direct: self.directSession)
                 let transfer = LimitedTransfer(OriginPolicy(url, allowSelfSigned: allowInsecureTLS, allowsPublicRedirect: true))
-                guard let (data, response) = try? await transfer.fetch(req, in: session),
+                guard let (data, response) = try? await transfer.fetch(req, via: route),
                       (200..<300).contains((response as? HTTPURLResponse)?.statusCode ?? 0),
                       !Task.isCancelled else { return nil }
                 let decodeQ = self.decodeQueue
@@ -503,13 +522,21 @@ final class LuminoImageCache: @unchecked Sendable {
         return (nsImage, cost)
     }
 
-    private static func hashKey(_ s: String) -> String {
-        var h: UInt64 = 14695981039346656037
-        for b in s.utf8 {
-            h ^= UInt64(b)
-            h &*= 1099511628211
+    // Use the same identity in the view, memory, coalescing and disk layers.
+    // Never persist raw authorization headers or reuse the old URL-only namespace.
+    static func resourceKey(_ url: URL, headers: [String: String], insecure: Bool) -> String {
+        var input = Data([insecure ? 1 : 0])
+        func append(_ value: String) {
+            input.append(contentsOf: "\(value.utf8.count):".utf8)
+            input.append(contentsOf: value.utf8)
         }
-        return String(format: "%016llx", h)
+        append(url.absoluteString)
+        for name in headers.keys.sorted() {
+            append(name.lowercased())
+            append(headers[name] ?? "")
+        }
+        return Data(SHA256.hash(data: input)).base64EncodedString()
+            .replacingOccurrences(of: "/", with: "_")
     }
 }
 
@@ -524,12 +551,10 @@ struct CachedRemoteImage<Placeholder: View>: View {
     @State private var image: NSImage?
     @State private var loadedKey: String?
 
-    private var cacheKey: String {
-        guard let url else { return "" }
-        return "\(url.absoluteString)|\(maxPixelSize)"
-    }
-
     var body: some View {
+        let cacheKey = url.map {
+            LuminoImageCache.resourceKey($0, headers: headers, insecure: allowInsecureTLS) + "|\(maxPixelSize)"
+        } ?? ""
         // Synchronous RAM-cache lookup avoids placeholder flash and .task churn when scrolling back
         let displayImage: NSImage? = {
             if let image, loadedKey == cacheKey {

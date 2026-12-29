@@ -1,7 +1,8 @@
 diff --git a/src/glsl/meson.build b/src/glsl/meson.build
 --- a/src/glsl/meson.build
 +++ b/src/glsl/meson.build
-@@ -29,8 +29,13 @@ if glslang_req.auto() and shaderc.found()
+@@ -29,8 +29,14 @@ if glslang_req.auto() and shaderc.found()
++# Changed by Lumino on 2026-12-29 for the macOS source build.
  
  elif not glslang_req.disabled()
  

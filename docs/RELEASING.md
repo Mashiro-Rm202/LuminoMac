@@ -8,13 +8,12 @@
 
 ## App / DMG 与完整对应源码发布
 
-**当前状态（v1.7.0 起）：已满足 GPL-3.0-or-later / LGPL 对应源码合规条件，可公开分发独立 DMG 与完整对应源码归档。**
+通过本地检查后再决定是否公开发布。许可证检查不涵盖特定国家或地区的专利许可，项目也未取得第三方平台的内容转授权。
 
-- [x] 所有 26 个上游源码包与 `libdovi` Rust 离线 crate 闭包均固定精确版本/提交与 SHA-256（`Scripts/source-deps.json` + `libdovi-3.3.2-vendor.tar.gz`），不再引入任何第三方预编译播放库；已移除 `uavs3d`、`LuaJIT`、`libbluray`、`OpenSSL`、`shaderc`、`abseil`。
-- [x] 在隔离前缀中全量从源码编译并链接单一 `libmpv.2.dylib`，保存完整构建脚本、源码补丁、生成 `config.h`、链接映射（已脱敏构建机路径）、工具版本与产物 SHA-256（详见[构建证据](BUILD_EVIDENCE.md)）。
-- [x] 通过 `python3 Scripts/build_libmpv_from_source.py --archive-only --archive-source <out.tar.gz>` 生成完整对应源码包 `Lumino-<version>-Corresponding-Source.tar.gz`（含干净的 `LuminoMac/`、全部 26 份上游源码包、`libdovi-3.3.2-vendor.tar.gz`、`build-evidence/` 与离线重建指南），与 DMG 同页发布于 GitHub Release，提供同等免费下载访问。
-- [x] 应用包 `Contents/Resources/Legal/` 随附完整 `LICENSE`、`THIRD_PARTY_NOTICES.md`、`LICENSES/`、`Scripts/source-deps.json`、源码补丁与全部 `docs/`；DMG 内 `安装说明.txt` 与 Release 页面清晰标明对应源码下载地址及无担保声明。
-- [x] 最终成品通过 `arm64`、`minos 14.0`、`otool -L`（零 `/opt/homebrew` / 零 `libhvf.dylib`）、`codesign --verify --deep --strict` 以及基础、回环网络、真实 Metal HDR10 渲染三套回归检查。
-- [ ] **签名与公证说明（个人开源发布策略）**：当前 GitHub Release 的 DMG 采用本地临时自签名（`CODESIGN_IDENTITY=-`），未购买 Apple Developer ID 证书与 Apple 公证。首次打开需由用户在核对 SHA-256 后手动放行（详见 `README.md` 与 DMG 内 `安装说明.txt`）。若未来启用 Developer ID 签名与公证，设置 `CODESIGN_IDENTITY` 与 `NOTARY_PROFILE` 环境变量即可由 `Scripts/package_dmg.sh` 自动完成。
+1. 确认版本与构建号，执行基础、网络和真实窗口测试。检查依赖更新、新增文件授权、第三方署名与修改日期。尤其核对 FFmpeg 的文件级许可、GnuTLS 的 ARM 汇编许可和 MPVKit 衍生适配的 LGPL 声明。
+2. 用 bash Scripts/package_dmg.sh 传入新的输出目录。脚本从用户目录运行时会导出审核清单，在独立临时目录中构建并清理，避免把用户名编入播放库。可在本地 .build/source-build/tarballs 放入同版完整源码中的 upstream-sources 全部文件。正式打包不接受自定义 LUMINO_MPV_DIR，开发调试仍可通过 bundle_app.sh 指定库。
+3. 打包脚本会生成 DMG、Corresponding-Source.tar.gz 与两份 SHA-256。归档包含 26 份上游源码、Rust 依赖、补丁、构建脚本和证据。发布前自动比对编译产物、签名后库内容、授权文本、着色器、归档属主、源码白名单与依赖摘要。不同构建路径或工具链的产物可以有不同哈希。
+4. 从实际镜像核对安装说明、首次打开和设置中的开源入口。发布页同时列出本版 DMG 和免费完整对应源码，保持访问条件一致。标明 GPL-3.0-or-later、无担保、FFmpeg LGPL-3.0-or-later、第三方声明、两份校验值及签名状态。GitHub 自动生成的代码快照缺少依赖，不能替代完整源码包。
+5. 本地临时签名不具备 Apple 开发者身份认证或公证效力。不要要求用户批量删除文件扩展属性。未发布的本地构建以配套源码包为准，设置中的版本链接仅在正式发布后可用。
 
-这是工程检查表。若未来涉及商业化、App Store 或特定法域的编解码专利合规要求，须另行评估。
+修改第三方库并重新链接时，请同步更新补丁、依赖清单中的版本和 SHA-256、许可证及索引，然后运行 README 的离线构建步骤。若修改 Rust 依赖，按构建脚本 verify_vendor 的相对路径与文件内容规则更新清单。可用本地临时签名运行自行修改的版本。

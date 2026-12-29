@@ -10,6 +10,16 @@ private final class DanmakuFixture: URLProtocol {
     override func startLoading() {
         guard let url = request.url else { return }
         let body: String
+        if url.path == "/x/v2/dm/web/seg.so", url.query?.contains("oid=44&") == true {
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            var data = Data()
+            let count = url.query?.hasSuffix("index=2") == true ? 1 : DanmakuService.segmentRowLimit + 1
+            for _ in 0..<count { data.append(contentsOf: [10, 3, 58, 1, 65]) }
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        }
         if url.path == "/x/v2/dm/web/seg.so", url.query?.contains("oid=33&") == true {
             let second = url.query?.hasSuffix("index=2") == true
             let row: [UInt8] = [10, 10, 8, second ? 2 : 1, 16, 232, 7, 24, 5, 58, 1, 65]
@@ -28,6 +38,11 @@ private final class DanmakuFixture: URLProtocol {
             body = #"<i><d p="1,1,25,1">first</d></i>"#
         case "/2.xml":
             body = #"<i><d p="1,1,25,1">second</d></i>"#
+        case "/barrage/base/dense":
+            body = #"{"segment_index":{"0":{"segment_name":"0"}}}"#
+        case "/barrage/segment/dense/0":
+            let row = #"{"content":"a","time_offset":3}"#
+            body = #"{"barrage_list":[null,42,"bad","# + String(repeating: row + ",", count: DanmakuService.segmentRowLimit) + row + "]}"
         case "/barrage/base/long":
             let pieces = (0...240).map { "\"\($0)\":{\"segment_start\":\($0 * 30000),\"segment_name\":\"\($0)\"}" }
             body = "{\"segment_index\":{" + pieces.joined(separator: ",") + "}}"
@@ -95,6 +110,18 @@ enum DanmakuRegression {
             precondition((try? BiliSegment.decode(invalid, index: 1)) == nil)
         }
         print("PASS Bilibili segment decoding, repeat IDs, malformed lengths and varints")
+        let heavy = DanmakuCandidate(id: "b", platform: "bilibili", platformLabel: "B", title: "", subtitle: "",
+                                     episodeTitle: nil, episodeNumber: 1, targetId: "44", extraId: nil, commentDuration: 720)
+        let dense = try await service.fetchComments(for: heavy, settings: settings)
+        precondition(dense.comments.count == DanmakuService.segmentRowLimit + 1 && dense.loadedSegments == 2)
+        precondition(dense.isPartial && dense.budgetReached && dense.coverageText.contains("上限"))
+        let qq = try await service.fetchComments(for: candidate("dense"), settings: settings)
+        precondition(qq.comments.count == DanmakuService.segmentRowLimit && qq.isPartial && qq.budgetReached)
+        let huge = #"<i><d p="1,1,25,1">"# + String(repeating: "字", count: 100_000) + #"</d><d p="2,1,25,1">后</d></i>"#
+        let clipped = try service.parseBilibiliXML(data: Data(huge.utf8), source: "local")
+        precondition(clipped.isPartial && clipped.comments.count == 2 && clipped.comments.last?.text == "后")
+        precondition(clipped.comments.first?.text == String(repeating: "字", count: 8192 / 3))
+        print("PASS segmented truncation, later segments and UTF-8 safe XML clipping")
         let long = candidate("long")
         var firstBatch: DanmakuService.CommentResult?
         let full = try await service.fetchComments(for: long, settings: settings, position: 7200) {

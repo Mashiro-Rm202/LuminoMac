@@ -1886,10 +1886,10 @@ final class MPVController: ObservableObject {
             req.allHTTPHeaderFields = sub.headers
             let policy = OriginPolicy(sub.url, allowSelfSigned: sub.allowSelfSigned, allowsPublicRedirect: true)
             do {
-                let session = sub.isEmby
-                    ? EmbyTransport.shared.session(for: sub.url, system: Self.subtitleSession, direct: Self.directSubtitleSession)
-                    : Self.subtitleSession
-                let (data, response) = try await LimitedTransfer(policy, limit: 32 * 1024 * 1024).fetch(req, in: session)
+                let route = sub.isEmby
+                    ? EmbyTransport.shared.route(for: sub.url, system: Self.subtitleSession, direct: Self.directSubtitleSession)
+                    : EmbyTransport.Route(Self.subtitleSession)
+                let (data, response) = try await LimitedTransfer(policy, limit: 32 * 1024 * 1024).fetch(req, via: route)
                 guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode), !data.isEmpty else {
                     throw URLError(.badServerResponse)
                 }

@@ -580,7 +580,7 @@ struct SettingsView: View {
                         VStack(alignment: .leading, spacing: 3) {
                             Text("Lumino for macOS · v\(LuminoVersion.current) (Apple Silicon)")
                                 .font(.system(size: 13.5, weight: .semibold))
-                            Text("基于 SwiftUI + libmpv (Metal / libplacebo / libdovi) + VideoToolbox + Anime4K v4 构建")
+                            Text("使用 mpv、FFmpeg (LGPLv3+)、libplacebo、libdovi 与 Anime4K")
                                 .font(.system(size: 12))
                                 .foregroundStyle(palette.secondaryText)
                         }
@@ -592,6 +592,19 @@ struct SettingsView: View {
                             .padding(.vertical, 4)
                             .background((shaderReady ? palette.success : palette.warning).opacity(0.15), in: Capsule())
                     }
+                    HStack(spacing: 12) {
+                        Text("GPLv3 或以后版本 · 不提供担保")
+                            .foregroundStyle(palette.secondaryText)
+                        Spacer()
+                        if let legal = Bundle.main.url(forResource: "Legal", withExtension: nil) {
+                            Button("开源许可与声明") { NSWorkspace.shared.open(legal) }
+                                .buttonStyle(LuminoGlassButtonStyle(compact: true))
+                        }
+                        if let releases = URL(string: "https://github.com/Mashiro-Rm202/LuminoMac/releases/tag/v\(LuminoVersion.current)") {
+                            Link("对应源码", destination: releases)
+                        }
+                    }
+                    .font(.system(size: 12))
                 }
             }
             .padding(28)

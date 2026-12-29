@@ -1,6 +1,6 @@
-# 构建与链接证据 · macOS arm64（v1.7.1 全量源码自编译）
+# 构建与链接证据 · macOS arm64（v1.7.2 全量源码自编译）
 
-2026-12-29 · 配方 `lumino-source-arm64-macos14-v1` · 目标 `arm64-apple-macos14.0` · [源码清单](../Scripts/source-deps.json) · [依赖审计](DEPENDENCY_AUDIT.md)
+2026-12-29 · 配方 `lumino-source-arm64-macos14-v2` · 目标 `arm64-apple-macos14.0` · [源码清单](../Scripts/source-deps.json) · [依赖审计](DEPENDENCY_AUDIT.md)
 
 本版本播放库 `libmpv.2.dylib` 由 `Scripts/build_libmpv_from_source.py` 在隔离前缀（`PKG_CONFIG_LIBDIR` 严格隔离，屏蔽 `/opt/homebrew` 与 `/usr/local` 依赖发现）中完全从官方上游源码包离线编译，并以 `-Wl,-force_load libmpv.a` + `-Wl,-dead_strip` + 显式 30 个静态归档白名单 + `-Wl,-exported_symbols_list`（仅导出 `_mpv_*` 公共 C API）链接生成。
 
@@ -8,14 +8,14 @@
 
 项目 | 值
 ---|---
-产物文件 | `libmpv.2.dylib`（`36,908,240` 字节 / `35.20 MiB`）
-未签名前链接产物 SHA-256 | `9699671dbfb76606b156ea1e85afec566ce676380a1a18da6aee2300de6158ec`（打包进 `Lumino.app` 后经 `codesign` 临时签名会更新 Mach-O 签名段）
+产物文件 | `libmpv.2.dylib`（`36,909,184` 字节 / `35.20 MiB`）
+未签名前链接产物 SHA-256 | `61292652917880335895674e3b299fa324f415e821dbe0aba87633ff37d85826`（打包进 `Lumino.app` 后经 `codesign` 临时签名会更新 Mach-O 签名段）
 架构与最低系统 | `arm64` · `minos 14.0` · `25` 个 Apple 系统动态库 · 零外部路径引用
 运行时探针 | `mpv-version = mpv v0.42.0` · `ffmpeg-version = n9.1` · GnuTLS 默认根证书 `/etc/ssl/cert.pem`
 构建主机与 SDK | Apple Silicon (`arm64`) · `MacOSX26.5.sdk`
 C/C++/ObjC 编译器 | `Apple clang version 21.0.0 (clang-2100.4.1.1)`
 构建工具 | `meson 1.13.1` · `ninja 1.13.2` · `cmake 4.5.1` · `pkgconf 3.0.11` · `rustc 1.101.0` · `cargo-c 0.10.28`
-`libdovi` 离线依赖包 | `libdovi-3.3.2-vendor.tar.gz` · SHA-256 `3453d2258ffea96febea1bb1c137610c65c5d03bf96c01f4aca8cfa18b2942c1`
+`libdovi` 离线依赖包 | `libdovi-3.3.2-vendor.tar.gz` · SHA-256 `a6690297a51cca207fe203815f2f406d3440ef61b79b62b15abb985d785dfb86`
 
 ## 26 份上游源码包校验值
 
@@ -57,7 +57,7 @@ C/C++/ObjC 编译器 | `Apple clang version 21.0.0 (clang-2100.4.1.1)`
 `libavcodec.a` | 925 | `libdav1d.a` | 58
 `libavformat.a` | 428 | `libharfbuzz.a` | 52
 `libavfilter.a` | 426 | `libMoltenVK.a` | 51
-`libgnutls.a` | 298 | `libuchardet.a` | 50
+`libgnutls.a` | 299 | `libuchardet.a` | 50
 `libmpv.a` | 220 | `libplacebo.a` | 46
 `libgmp.a` | 203 | `libglslang.a` | 35
 `libnettle.a` | 135 | `libswscale.a` | 35
@@ -98,3 +98,7 @@ C/C++/ObjC 编译器 | `Apple clang version 21.0.0 (clang-2100.4.1.1)`
 ```
 
 实测宏：`CONFIG_GPL=0`、`CONFIG_NONFREE=0`、`CONFIG_VERSION3=1`、`CONFIG_OPENSSL=0`、`CONFIG_GNUTLS=1`、`CONFIG_GMP=1`、`CONFIG_LIBDAV1D=1`、`CONFIG_LIBASS=1`、`CONFIG_LIBPLACEBO=1`、`CONFIG_VIDEOTOOLBOX=1`、`CONFIG_VULKAN=1`。
+
+## 校验范围
+
+上表记录本次构建样本。不同构建目录、工具链与签名可改变字节摘要。实际发行包以同版归档内 build-evidence/BUILD_METADATA.json 和随包 SHA-256 为准。Rust vendor 校验按每个相对路径与文件内容计算，固定值见 Scripts/source-deps.json。发布时重新写入不含本机属主和时间戳的归档，并记录其文件摘要。

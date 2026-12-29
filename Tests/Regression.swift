@@ -13,6 +13,9 @@ private final class MockHTTP: URLProtocol {
         var imageData: Data?
         switch url.path {
         case "/image", "/large":
+            if url.query == "private", request.value(forHTTPHeaderField: "X-Emby-Token") != "fixture-a" {
+                status = 403
+            }
             Thread.sleep(forTimeInterval: 0.06)
             imageData = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
             body = ""
@@ -597,8 +600,38 @@ struct Regression {
             precondition(new != nil && stale == nil)
             await cache.clearDiskCacheAsync()
             let files = try fm.contentsOfDirectory(atPath: index.path)
-            precondition(files.isEmpty && cache.cachedImage(for: "\(url.absoluteString)|960") == nil)
+            precondition(files.isEmpty && cache.cachedImage(for: LuminoImageCache.resourceKey(url, headers: [:], insecure: false) + "|960") == nil)
             print("PASS image cancellation, same-key refill and clear")
+
+            let privateURL = URL(string: "https://media.test/image?private")!
+            let allowed = ["X-Emby-Token": "fixture-a"]
+            let denied = ["X-Emby-Token": "fixture-b"]
+            async let firstImage = cache.loadImage(url: privateURL, headers: allowed)
+            async let secondImage = cache.loadImage(url: privateURL, headers: denied)
+            let pair = await (firstImage, secondImage)
+            precondition(pair.0 != nil && pair.1 == nil)
+            let ramHit = await cache.loadImage(url: privateURL, headers: denied)
+            _ = await cache.diskCacheSizeStringAsync()
+            let fresh = LuminoImageCache(directory: index, session: session)
+            let diskHit = await fresh.loadImage(url: privateURL, headers: denied)
+            let saved = try fm.contentsOfDirectory(atPath: index.path)
+            precondition(ramHit == nil && diskHit == nil && saved.count == 1 && !saved[0].contains("fixture"))
+            await cache.clearDiskCacheAsync()
+            print("PASS artwork account isolation for concurrent requests, memory and disk")
+
+            var owner: EmbyTransport.Route? = EmbyTransport.Route(URLSession(configuration: session.configuration), owned: true)
+            weak var retired: EmbyTransport.Route?
+            retired = owner
+            do {
+                let borrower = owner!
+                owner = nil
+                try await Task.sleep(nanoseconds: 30_000_000)
+                let (bytes, _) = try await LimitedTransfer(OriginPolicy(url, allowSelfSigned: false))
+                    .fetch(URLRequest(url: url), via: borrower)
+                precondition(!bytes.isEmpty)
+            }
+            precondition(retired == nil)
+            print("PASS retired proxy stays usable through queued transfer")
         }
         let first = MediaPage(items: [], rawCount: 24, rawTotal: 100, start: 0, limit: 24)
         let last = MediaPage(items: [], rawCount: 0, rawTotal: 100, start: 60, limit: 60)

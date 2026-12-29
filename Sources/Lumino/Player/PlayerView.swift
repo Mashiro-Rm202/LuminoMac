@@ -2192,23 +2192,24 @@ struct PlayerView: View {
     private func startNextEpisodeCountdown(for sessionId: UInt64) {
         cancelNextEpisodeCountdown()
         nextEpisodeCountdown = 5
-        nextEpisodeTask = Task {
+        nextEpisodeTask = Task { @MainActor in
+            // A cancelled task may not have started yet. Never restore its
+            // countdown or overwrite a replacement after suspension.
             for remaining in stride(from: 5, through: 1, by: -1) {
-                await MainActor.run {
-                    guard isPlayerAlive, sessionId == activeSessionId, mpv.isAtEOF else {
-                        nextEpisodeCountdown = nil
-                        return
-                    }
-                    nextEpisodeCountdown = remaining
+                guard !Task.isCancelled else { return }
+                guard isPlayerAlive, sessionId == activeSessionId, mpv.isAtEOF, hasNextEpisode else {
+                    cancelNextEpisodeCountdown()
+                    return
                 }
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
-                if Task.isCancelled { return }
+                nextEpisodeCountdown = remaining
+                do { try await Task.sleep(nanoseconds: 1_000_000_000) }
+                catch { return }
             }
-            await MainActor.run {
-                nextEpisodeCountdown = nil
-                guard isPlayerAlive, sessionId == activeSessionId, mpv.isAtEOF, hasNextEpisode else { return }
-                playEpisode(at: episodes.index + 1)
-            }
+            guard !Task.isCancelled else { return }
+            nextEpisodeCountdown = nil
+            nextEpisodeTask = nil
+            guard isPlayerAlive, sessionId == activeSessionId, mpv.isAtEOF, hasNextEpisode else { return }
+            playEpisode(at: episodes.index + 1)
         }
     }
 

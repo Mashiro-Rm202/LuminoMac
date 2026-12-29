@@ -1,14 +1,14 @@
-# 全量源码自编译依赖许可审计（v1.7.1）
+# 全量源码自编译依赖许可审计（v1.7.2）
 
 2026-12-29 · Apple Silicon / macOS 14.0+ · [源码清单](../Scripts/source-deps.json) · [构建证据](BUILD_EVIDENCE.md) · [授权原文索引](LICENSE_INDEX.md) · [发布检查](RELEASING.md)
 
-**结论：本版本（v1.7.1 / Build 21）内置播放引擎 `libmpv.2.dylib` 已 100% 由经 SHA-256 固定的官方上游源码包离线自编译生成，不再包含任何 MPVKit 预编译 XCFramework，且随 GitHub Release 同页免费提供完整对应源码归档（`Lumino-1.7.1-Corresponding-Source.tar.gz`），满足 GPL-3.0-or-later 组合二进制分发条件。**
+1.7.2（构建 22）使用固定上游源码和 Rust 离线依赖编译播放库。发布者须将完整对应源码与安装包同页免费提供。许可与再链接材料见[第三方声明](../THIRD_PARTY_NOTICES.md)，同时核对[补充文件级许可](../LICENSES/notices/)。本记录描述技术证据，无法替代专利、商标和第三方服务的独立授权。
 
 相比此前依赖 MPVKit 1.1.1 的方案，本次从源码构建永久移除了 6 个 Lumino 不需要或存在溯源缺口的组件：`uavs3d`、`LuaJIT`、`libbluray`/`libudfread`、`OpenSSL`（改由单一 `GnuTLS` 承担全部 TLS）、`shaderc` 与 `abseil`（`libplacebo` 直接链接原生 `glslang 16.2.0`），并将窗口实时缩放逻辑从二进制 `ld -r -alias` 改写为公开透明的源码补丁（`Scripts/patches/mpv-moltenvk-context.patch`）。
 
 ## 许可组合路径说明
 
-Lumino 整体按 **GPL-3.0-or-later** 分发，组合内置静态链接的第三方库时各许可路径均与 GPLv3 完全兼容：
+Lumino 整体按 **GPL-3.0-or-later** 分发，组合内置静态链接的第三方库时采用下列许可路径。
 
 - **L（LGPL-2.1+ / LGPL-3.0+）**：与 GPLv3 组合兼容；保留原许可、修改说明与构建配置，并在同发布页提供完整对应源码、补丁与重建脚本。
 - **P（MIT / BSD-2-Clause / BSD-3-Clause / ISC / Zlib / FTL）**：宽松许可，与 GPLv3 兼容；保留版权声明、许可原文及特定归属条款（如 FreeType FTL）。
@@ -20,7 +20,7 @@ Lumino 整体按 **GPL-3.0-or-later** 分发，组合内置静态链接的第三
 ---|---|---|---|---
 1 | `gmp` | `6.3.0` | [L · LGPL-3.0+](../LICENSES/GMP.txt)（双授权见 [GMP-grant](../LICENSES/GMP-grant.txt)） | 静态 `libgmp.a`（203 成员）；供 Nettle/Hogweed 与 FFmpeg 使用。
 2 | `nettle` | `3.10` | [L · LGPL-3.0+](../LICENSES/Nettle.txt)（[选择声明](../LICENSES/Nettle-choice.txt)） | 静态 `libnettle.a`（135）+ `libhogweed.a`（104）；禁用 OpenSSL 与汇编。
-3 | `gnutls` | `3.8.11` | [L · LGPL-2.1+](../LICENSES/GnuTLS.txt)（含 [crau](../LICENSES/crau.txt)、[inih](../LICENSES/inih.txt)） | 静态 `libgnutls.a`（298）；内置 libtasn1/unistring，信任根指向 `/etc/ssl/cert.pem`。
+3 | `gnutls` | `3.8.11` | [L · LGPL-2.1+](../LICENSES/GnuTLS.txt)（含 [crau](../LICENSES/crau.txt)、[inih](../LICENSES/inih.txt)） | 静态 `libgnutls.a`（299）；内置 libtasn1/unistring，链接系统 zlib（[许可与 ARM 实现](../LICENSES/notices/gnutls.txt)），信任根指向 `/etc/ssl/cert.pem`。
 4 | `libunibreak` | `6.1` | [P · Zlib](../LICENSES/libunibreak.txt)（含 [Unicode](../LICENSES/Unicode.txt)） | 静态 `libunibreak.a`（5）；供 libass 断行使用。
 5 | `freetype` | `2.14.3` | [P · FTL](../LICENSES/FreeType-FTL.txt)（含 [BDF/PCF/hash/zlib](../LICENSES/FreeType.txt)） | 静态 `libfreetype.a`（27）；启用系统 zlib，禁用 HarfBuzz/PNG/Brotli。
 6 | `fribidi` | `1.0.16` | [L · LGPL-2.1+](../LICENSES/FriBidi.txt) | 静态 `libfribidi.a`（9）；双向字幕排版。

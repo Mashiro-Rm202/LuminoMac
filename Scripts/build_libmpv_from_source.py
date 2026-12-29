@@ -12,6 +12,7 @@ no libbluray, no duplicate OpenSSL) and zero /opt/homebrew runtime links.
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import gzip
 import hashlib
 import json
 import os
@@ -193,6 +194,45 @@ def safe_extract_tar(tf: tarfile.TarFile, dest: Path):
     tf.extractall(dest)
 
 
+def write_source_tar(root: Path, dest: Path, arcname: str):
+    # Do not publish local uid, login, timestamps, absolute names or pax xattrs.
+    def clean(entry):
+        if not (entry.isfile() or entry.isdir()):
+            sys.exit(f"Unexpected link or special file in source tree: {entry.name}")
+        entry.uid = entry.gid = entry.mtime = 0
+        entry.uname = entry.gname = ""
+        entry.mode = 0o755 if entry.isdir() or entry.mode & 0o111 else 0o644
+        entry.pax_headers = {}
+        return entry
+
+    with dest.open("wb") as out, gzip.GzipFile(filename="", mode="wb", fileobj=out, mtime=0) as gz:
+        with tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as tf:
+            tf.add(root, arcname=arcname, filter=clean)
+
+
+def verify_vendor(path: Path, manifest: dict):
+    # Validate paths and contents independently of compression, timestamps and
+    # uid. cargo vendor on another machine may use a different gzip implementation.
+    if not path.is_file():
+        sys.exit(f"Missing vendor archive: {path}")
+    entries = {}
+    with tarfile.open(path, "r:gz") as tf:
+        for member in tf:
+            parts = Path(member.name).parts
+            if (not parts or parts[0] != "vendor" or ".." in parts or member.name in entries
+                    or str(Path(member.name)) != member.name):
+                sys.exit("Invalid vendor path")
+            if member.isdir():
+                continue
+            if not member.isfile():
+                sys.exit("Invalid vendor entry")
+            with tf.extractfile(member) as src:
+                entries[member.name] = hashlib.sha256(src.read()).hexdigest()
+    digest = hashlib.sha256(json.dumps(entries, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    if digest != manifest["libdovi_vendor_tree_sha256"]:
+        sys.exit(f"Vendor content SHA-256 mismatch: {digest}")
+
+
 def load_manifest():
     data = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
     by_name = {c["name"]: c for c in data["components"]}
@@ -352,6 +392,11 @@ def build_all(work_root: Path, jobs: int, force: bool = False, offline: bool = F
     out_dir = PROJECT_DIR / ".build" / "source-mpv-arm64"
     stamp_file = out_dir / ".manifest.sha256"
     want_stamp = expected_output_stamp()
+    vendor_tarball = tarballs_dir / "libdovi-3.3.2-vendor.tar.gz"
+    if offline:
+        for comp in manifest["components"]:
+            ensure_tarball(comp, tarballs_dir, offline=True)
+        verify_vendor(vendor_tarball, manifest)
 
     if (
         not force
@@ -392,7 +437,9 @@ def build_all(work_root: Path, jobs: int, force: bool = False, offline: bool = F
         tb[comp["name"]] = ensure_tarball(comp, tarballs_dir, offline=offline)
 
     env = base_env(prefix, sdk_path, tools)
-    recipe_key = manifest["recipe_version"]
+    if offline:
+        env['CARGO_NET_OFFLINE'] = 'true'
+    recipe_key = manifest["recipe_version"] + "|" + want_stamp
 
     def key_for(*names):
         return hashlib.sha256(
@@ -540,21 +587,17 @@ def build_all(work_root: Path, jobs: int, force: bool = False, offline: bool = F
         mark_done(stamps, "dav1d", key_for("dav1d"))
 
     # 12. libdovi 3.3.2 (pinned Cargo.lock + vendored Rust crates for complete corresponding source)
-    vendor_tarball = tarballs_dir / "libdovi-3.3.2-vendor.tar.gz"
-    expected_vendor_sha = manifest.get("libdovi_vendor_sha256")
-    if not step_done(stamps, "libdovi", key_for("libdovi")):
+    if not offline and vendor_tarball.is_file():
+        verify_vendor(vendor_tarball, manifest)
+    if not vendor_tarball.is_file() or not step_done(stamps, "libdovi", key_for("libdovi")):
         log("\n==> [12/17] Building libdovi 3.3.2 (stable Rust, --locked, vendored crates)...")
         src = extract_tarball(tb["libdovi"], src_root / "libdovi")
         dovi_dir = src / "dolby_vision"
         vendor_dir = src / "vendor"
         e = env.copy()
-        e["RUSTFLAGS"] = "-C panic=abort"
+        e["RUSTFLAGS"] = f"-C panic=abort --remap-path-prefix={work_root}=/lumino-build"
         e["CARGO_HOME"] = str(work_root / "cargo-home")
         if vendor_tarball.is_file():
-            if expected_vendor_sha:
-                actual_v = sha256_file(vendor_tarball)
-                if actual_v != expected_vendor_sha:
-                    sys.exit(f"SHA-256 mismatch for {vendor_tarball}: expected {expected_vendor_sha}, got {actual_v}")
             with tarfile.open(vendor_tarball, "r:gz") as tf:
                 safe_extract_tar(tf, src)
         else:
@@ -562,8 +605,8 @@ def build_all(work_root: Path, jobs: int, force: bool = False, offline: bool = F
                 sys.exit(f"Missing {vendor_tarball} in --offline mode")
             run(["cargo", "vendor", "--locked", str(vendor_dir)], cwd=dovi_dir, env=e)
             tmp_v = tarballs_dir / "libdovi-3.3.2-vendor.tar.gz.tmp"
-            with tarfile.open(tmp_v, "w:gz") as tf:
-                tf.add(vendor_dir, arcname="vendor")
+            write_source_tar(vendor_dir, tmp_v, "vendor")
+            verify_vendor(tmp_v, manifest)
             tmp_v.rename(vendor_tarball)
 
         cargo_cfg_dir = dovi_dir / ".cargo"
@@ -1008,6 +1051,7 @@ def collect_build_metadata(manifest, dylib_path: Path, link_map: Path, vendor_ta
         "dylib_sha256": sha256_file(dylib_path),
         "dylib_size_bytes": dylib_path.stat().st_size,
         "libdovi_vendor_sha256": sha256_file(vendor_tarball) if vendor_tarball.is_file() else None,
+        "recipe_digest": expected_output_stamp(),
         "host_arch": platform.machine(),
         "sdk_basename": os.path.basename(sdk_path),
         "tools": {
@@ -1036,8 +1080,8 @@ def archive_corresponding_source(work_root: Path, output_tar_gz: Path):
     tarballs_dir = work_root / "tarballs"
     artifacts_dir = work_root / "config-artifacts"
     vendor_tarball = tarballs_dir / "libdovi-3.3.2-vendor.tar.gz"
-    if not vendor_tarball.is_file():
-        sys.exit(f"Missing {vendor_tarball}; build first.")
+    if not vendor_tarball.is_file() or not (artifacts_dir / "libmpv.link.map").is_file():
+        sys.exit("Missing vendor archive or build evidence; build first.")
 
     output_tar_gz = output_tar_gz.resolve()
     output_tar_gz.parent.mkdir(parents=True, exist_ok=True)
@@ -1055,12 +1099,25 @@ def archive_corresponding_source(work_root: Path, output_tar_gz: Path):
         for comp in manifest["components"]:
             src = ensure_tarball(comp, tarballs_dir, offline=True)
             shutil.copy2(src, up_dst / src.name)
-        shutil.copy2(vendor_tarball, up_dst / vendor_tarball.name)
+        # Older local caches may have matching files but contain personal tar metadata.
+        verify_vendor(vendor_tarball, manifest)
+        with tempfile.TemporaryDirectory(dir=tmp) as vendor_tmp:
+            with tarfile.open(vendor_tarball, "r:gz") as tf:
+                safe_extract_tar(tf, Path(vendor_tmp))
+            packaged_vendor = up_dst / vendor_tarball.name
+            write_source_tar(Path(vendor_tmp) / "vendor", packaged_vendor, "vendor")
+            verify_vendor(packaged_vendor, manifest)
 
         # 3. Build evidence & config.h artifacts (sanitize local build-root paths)
         ev_dst = stage / "build-evidence"
         if artifacts_dir.is_dir():
             shutil.copytree(artifacts_dir, ev_dst)
+            meta_path = ev_dst / "BUILD_METADATA.json"
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if meta["recipe_digest"] != expected_output_stamp() or meta["components"] != manifest["components"]:
+                sys.exit("Build evidence is stale. Rebuild before archiving.")
+            meta["libdovi_vendor_sha256"] = sha256_file(packaged_vendor)
+            meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
             root_str = str(PROJECT_DIR)
             work_str = str(work_root)
             for p in ev_dst.rglob("*"):
@@ -1090,8 +1147,7 @@ def archive_corresponding_source(work_root: Path, output_tar_gz: Path):
         )
 
         tmp_out = output_tar_gz.with_suffix(".gz.tmp")
-        with tarfile.open(tmp_out, "w:gz") as tf:
-            tf.add(stage, arcname=stage.name)
+        write_source_tar(stage, tmp_out, stage.name)
         tmp_out.rename(output_tar_gz)
 
     digest = sha256_file(output_tar_gz)

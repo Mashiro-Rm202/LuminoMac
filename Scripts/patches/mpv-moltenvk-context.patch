@@ -1,7 +1,8 @@
 diff --git a/meson.build b/meson.build
 --- a/meson.build
 +++ b/meson.build
-@@ -880,5 +880,8 @@ if features['audiounit'] or features['coreaudio'] or features['avfoundation']
+@@ -880,5 +880,9 @@ if features['audiounit'] or features['coreaudio'] or features['avfoundation']
++# Changed by Lumino on 2026-12-29 for the macOS source build.
      sources += files('audio/out/ao_coreaudio_chmap.c',
                       'audio/out/ao_coreaudio_utils.c')
 +    if not features['cocoa']
@@ -31,7 +32,8 @@ diff --git a/meson.build b/meson.build
 diff --git a/meson.options b/meson.options
 --- a/meson.options
 +++ b/meson.options
-@@ -101,6 +101,7 @@ option('gl-dxinterop-d3d9', type: 'feature', value: 'auto', description: 'OpenGL
+@@ -101,6 +101,8 @@ option('gl-dxinterop-d3d9', type: 'feature', value: 'auto', description: 'OpenGL
++# Changed by Lumino on 2026-12-29 for the macOS source build.
  option('ios-gl', type: 'feature', value: 'auto', description: 'iOS OpenGL ES interop support')
  option('videotoolbox-gl', type: 'feature', value: 'auto', description: 'Videotoolbox with OpenGL')
  option('videotoolbox-pl', type: 'feature', value: 'auto', description: 'Videotoolbox with libplacebo')
@@ -42,7 +44,8 @@ diff --git a/meson.options b/meson.options
 diff --git a/video/out/gpu/context.c b/video/out/gpu/context.c
 --- a/video/out/gpu/context.c
 +++ b/video/out/gpu/context.c
-@@ -50,6 +50,7 @@ extern const struct ra_ctx_fns ra_ctx_vulkan_xlib;
+@@ -50,6 +50,8 @@ extern const struct ra_ctx_fns ra_ctx_vulkan_xlib;
++// Changed by Lumino on 2026-12-29 for the macOS source build.
  extern const struct ra_ctx_fns ra_ctx_vulkan_android;
  extern const struct ra_ctx_fns ra_ctx_vulkan_display;
  extern const struct ra_ctx_fns ra_ctx_vulkan_mac;
@@ -63,7 +66,8 @@ diff --git a/video/out/gpu/context.c b/video/out/gpu/context.c
 diff --git a/video/out/vulkan/common.h b/video/out/vulkan/common.h
 --- a/video/out/vulkan/common.h
 +++ b/video/out/vulkan/common.h
-@@ -22,6 +22,9 @@
+@@ -22,6 +22,10 @@
++// Changed by Lumino on 2026-12-29 for the macOS source build.
  #if HAVE_WIN32_DESKTOP
  #define VK_USE_PLATFORM_WIN32_KHR
  #endif

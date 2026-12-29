@@ -617,8 +617,9 @@ final class DanmakuService {
             var missing = 0
             var budget = CommentBudget()
             var truncated = false
+            var segmentLimited = false
             var previewSent = false
-            try await withThrowingTaskGroup(of: [DanmakuComment]?.self) { group in
+            try await withThrowingTaskGroup(of: CommentResult?.self) { group in
                 var cursor = 0
                 while cursor < count || !group.isEmpty {
                     try Task.checkCancellation()
@@ -639,7 +640,8 @@ final class DanmakuService {
                     try Task.checkCancellation()
                     if let result {
                         loaded += 1
-                        for row in result where seen.insert(row.id).inserted {
+                        segmentLimited = segmentLimited || result.budgetReached
+                        for row in result.comments where seen.insert(row.id).inserted {
                             guard budget.accept(row) else { truncated = true; break }
                             rows.append(row)
                         }
@@ -651,14 +653,15 @@ final class DanmakuService {
                     if !previewSent, let onPreview, !rows.isEmpty, loaded + missing < count {
                         previewSent = true
                         await onPreview(CommentResult(comments: rows.sorted { $0.time < $1.time },
-                                                     totalSegments: count, loadedSegments: loaded, missingSegments: missing))
+                                                     totalSegments: count, loadedSegments: loaded, missingSegments: missing,
+                                                     budgetReached: segmentLimited))
                     }
                 }
             }
             try Task.checkCancellation()
             if !rows.isEmpty {
                 let partial = CommentResult(comments: rows.sorted { $0.time < $1.time }, totalSegments: count,
-                                            loadedSegments: loaded, missingSegments: count - loaded, budgetReached: truncated)
+                                            loadedSegments: loaded, missingSegments: count - loaded, budgetReached: truncated || segmentLimited)
                 if truncated || loaded == count { return partial }
                 let xml = try? await fetchBilibiliXML(cid: cid)
                 try Task.checkCancellation()
@@ -950,14 +953,15 @@ final class DanmakuService {
 
         var budget = CommentBudget()
         var truncated = false
+        var segmentLimited = false
         func snapshot() -> CommentResult {
             CommentResult(comments: comments.sorted { $0.time < $1.time }, totalSegments: total,
-                          loadedSegments: loaded, missingSegments: failed, budgetReached: truncated)
+                          loadedSegments: loaded, missingSegments: failed, budgetReached: truncated || segmentLimited)
         }
 
         // A sliding window lets one slow segment finish independently. Publish a small
         // first result and sparse, exponentially spaced updates on long downloads.
-        try await withThrowingTaskGroup(of: [DanmakuComment]?.self) { group in
+        try await withThrowingTaskGroup(of: CommentResult?.self) { group in
             var next = 0
             var previewAt = concurrency
             var finished = 0
@@ -973,7 +977,8 @@ final class DanmakuService {
                 finished += 1
                 if let batch {
                     loaded += 1
-                    for item in batch where seen.insert(item.id).inserted {
+                    segmentLimited = segmentLimited || batch.budgetReached
+                    for item in batch.comments where seen.insert(item.id).inserted {
                         guard budget.accept(item) else { truncated = true; break }
                         comments.append(item)
                     }
@@ -998,8 +1003,7 @@ final class DanmakuService {
         private enum RootKey: String, CodingKey { case barrage_list }
         private enum RowKey: String, CodingKey { case content, time_offset, id, content_style }
         private struct Style: Decodable { let color: String? }
-        private struct Skip: Decodable {}
-        let comments: [DanmakuComment]
+        let result: CommentResult
 
         init(from decoder: Decoder) throws {
             let name = Self.segmentNameKey.flatMap { decoder.userInfo[$0] as? String } ?? ""
@@ -1008,13 +1012,12 @@ final class DanmakuService {
             var out: [DanmakuComment] = []
             var remainingRows = DanmakuService.segmentRowLimit
             var remainingBytes = DanmakuService.segmentByteLimit
+            var limited = false
             while !list.isAtEnd {
                 try Task.checkCancellation()
                 let index = list.currentIndex
-                guard let row = try? list.nestedContainer(keyedBy: RowKey.self) else {
-                    _ = try? list.decode(Skip.self)
-                    continue
-                }
+                let entry = try list.superDecoder()
+                guard let row = try? entry.container(keyedBy: RowKey.self) else { continue }
                 guard let text = try? row.decode(String.self, forKey: .content), !text.isEmpty else { continue }
                 let time: Double
                 if let d = try? row.decode(Double.self, forKey: .time_offset) {
@@ -1039,16 +1042,16 @@ final class DanmakuService {
                 let comment = DanmakuComment(id: "qq:\(id)", time: time / 1000.0, mode: .scroll, colorHex: colorHex,
                                              text: text, source: "qq")
                 let cost = comment.text.utf8.count + comment.id.utf8.count + comment.source.utf8.count
-                guard remainingRows > 0, cost <= remainingBytes else { break }
+                guard remainingRows > 0, cost <= remainingBytes else { limited = true; break }
                 remainingRows -= 1
                 remainingBytes -= cost
                 out.append(comment)
             }
-            comments = out
+            result = CommentResult(comments: out, budgetReached: limited)
         }
     }
 
-    private func tencentSegment(vid: String, name: String) async throws -> [DanmakuComment]? {
+    private func tencentSegment(vid: String, name: String) async throws -> CommentResult? {
         try Task.checkCancellation()
         guard let url = URL(string: "https://dm.video.qq.com/barrage/segment/\(vid)/\(name)") else { return nil }
         var req = URLRequest(url: url)
@@ -1058,7 +1061,7 @@ final class DanmakuService {
         try Task.checkCancellation()
         let decoder = JSONDecoder()
         if let key = TencentSegmentPayload.segmentNameKey { decoder.userInfo[key] = name }
-        return try? decoder.decode(TencentSegmentPayload.self, from: data).comments
+        return try? decoder.decode(TencentSegmentPayload.self, from: data).result
     }
 
     // MARK: - Dandanplay Compatible API
@@ -1179,7 +1182,7 @@ final class DanmakuService {
             throw NSError(domain: "DanmakuService", code: 3, userInfo: [NSLocalizedDescriptionKey: "弹幕 XML 解析失败：\(reason)"])
         }
         return CommentResult(comments: parser.comments.sorted { $0.time < $1.time },
-                             budgetReached: parser.budgetReached, incompleteXML: !ok && !parser.budgetReached)
+                             budgetReached: parser.budgetReached || parser.clippedAny, incompleteXML: !ok && !parser.budgetReached)
     }
 
     // Decode rows on demand instead of materializing the whole comments array
@@ -1187,7 +1190,6 @@ final class DanmakuService {
     private struct DandanPayload: Decodable {
         static let sourceKey = CodingUserInfoKey(rawValue: "commentSource")
         private enum Key: String, CodingKey { case comments, p, m, cid }
-        private struct Skip: Decodable {}
         let result: CommentResult
 
         init(from decoder: Decoder) throws {
@@ -1200,10 +1202,8 @@ final class DanmakuService {
             while !rows.isAtEnd {
                 try Task.checkCancellation()
                 let index = rows.currentIndex
-                guard let row = try? rows.nestedContainer(keyedBy: Key.self) else {
-                    _ = try? rows.decode(Skip.self)
-                    continue
-                }
+                let entry = try rows.superDecoder()
+                guard let row = try? entry.container(keyedBy: Key.self) else { continue }
                 guard let p = try? row.decode(String.self, forKey: .p),
                       let text = try? row.decode(String.self, forKey: .m), !text.isEmpty else { continue }
                 let parts = p.split(separator: ",")
@@ -1252,6 +1252,8 @@ private final class BilibiliXMLParser: NSObject, XMLParserDelegate {
     private(set) var budgetReached = false
     private var currentP: String?
     private var currentText: String = ""
+    private var clipped = false
+    private(set) var clippedAny = false
     private var counter: Int = 0
 
     init(source: String) {
@@ -1269,17 +1271,31 @@ private final class BilibiliXMLParser: NSObject, XMLParserDelegate {
         depth += 1
         if elementName == "d" {
             currentP = attributeDict["p"]
+            clipped = false
             currentText = ""
         }
     }
 
     func parser(_ parser: XMLParser, foundCharacters string: String) {
         if Task.isCancelled { parser.abortParsing(); return }
-        guard currentP != nil else { return }
-        let maxSingleBytes = min(8192, budget.remainingBytes)
-        if currentText.utf8.count < maxSingleBytes {
+        guard currentP != nil, !clipped else { return }
+        let available = 8192 - currentText.utf8.count
+        guard string.utf8.count > available else {
             currentText += string
+            return
         }
+        // Foundation can deliver the whole element in one callback. Do not
+        // split a UTF-8 scalar or append later callbacks after losing a prefix.
+        var prefix = string.utf8.prefix(available)
+        while !prefix.isEmpty {
+            if let valid = String(bytes: prefix, encoding: .utf8) {
+                currentText += valid
+                break
+            }
+            prefix = prefix.dropLast()
+        }
+        clipped = true
+        clippedAny = true
     }
 
     func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
@@ -1359,7 +1375,8 @@ enum BiliSegment {
         index: Int,
         maxRows: Int = DanmakuService.segmentRowLimit,
         maxBytes: Int = DanmakuService.segmentByteLimit
-    ) throws -> [DanmakuComment] {
+    ) throws -> DanmakuService.CommentResult {
+        var limited = false
         var reply = Reader(bytes: data)
         var rows: [DanmakuComment] = []
         var remainingRows = maxRows
@@ -1390,11 +1407,11 @@ enum BiliSegment {
                                          mode: mode == 4 ? .bottom : mode == 5 ? .top : .scroll,
                                          colorHex: color, text: text, source: "bilibili")
             let cost = comment.text.utf8.count + comment.id.utf8.count + comment.source.utf8.count
-            guard remainingRows > 0, cost <= remainingBytes else { break }
+            guard remainingRows > 0, cost <= remainingBytes else { limited = true; break }
             remainingRows -= 1
             remainingBytes -= cost
             rows.append(comment)
         }
-        return rows
+        return DanmakuService.CommentResult(comments: rows, budgetReached: limited)
     }
 }

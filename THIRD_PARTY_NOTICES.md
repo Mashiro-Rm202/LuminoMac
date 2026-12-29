@@ -21,6 +21,14 @@
 
 完整组件许可、逐项构建配置与对应源码归档说明见[依赖审计](docs/DEPENDENCY_AUDIT.md)、[构建证据](docs/BUILD_EVIDENCE.md)与[原文索引](docs/LICENSE_INDEX.md)。
 
+## 文件级授权与再链接
+
+安装包和对应源码均保留 [文件级许可与版权原文](LICENSES/notices/)，按上游项目名归档，来源与校验值见 [索引](docs/LICENSE_INDEX.md)。其中包括 FFmpeg 内的 WebRTC iLBC、Speex、HDCD、Ogg、图像滤镜及 Independent JPEG Group，GnuTLS 中 Andy Polyakov 的 ARM 实现及 CRYPTOGAMS 条款，以及 mpv 的 ISC 接口、dav1d、libass、HarfBuzz、glslang 等文件的独立署名。补充文本覆盖部分可选文件，实际链接对象以同版链接映射为准。
+
+This software is based in part on the work of the Independent JPEG Group.
+
+本软件使用 FFmpeg（LGPL-3.0-or-later）。各库保留其原许可。用户可按相应许可修改库、重新链接和调试修改后的程序。使用同版本完整对应源码，在 README 的离线构建步骤中解包、应用或调整补丁并重建播放库后，可用本地签名生成自己的应用。源码补丁基于 [MPVKit 的 MoltenVK 适配](https://github.com/mpvkit/MPVKit/blob/a828daa337ab42d15799443391cd9151bb9e9d47/Sources/BuildScripts/patch/libmpv/0001-player-add-moltenvk-context.patch)，新增文件中的 LGPL-2.1-or-later 声明和修改日期继续保留。Lumino 对自有部分采用 GPL-3.0-or-later，不改变第三方文件的原有授权。
+
 ## 可选工具与系统
 
 [yt-dlp](https://github.com/yt-dlp/yt-dlp) 由用户独立安装，Lumino 仅在网页解析时以子进程调用，不随源码或应用安装包分发，见[上游许可说明](LICENSES/yt-dlp-external.txt)。

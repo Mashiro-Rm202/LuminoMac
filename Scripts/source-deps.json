@@ -1,7 +1,7 @@
 {
-  "recipe_version": "lumino-source-arm64-macos14-v1",
+  "recipe_version": "lumino-source-arm64-macos14-v2",
   "target": "arm64-apple-macos14.0",
-  "libdovi_vendor_sha256": "3453d2258ffea96febea1bb1c137610c65c5d03bf96c01f4aca8cfa18b2942c1",
+  "libdovi_vendor_tree_sha256": "64dd53fa78eebe52069d6aa4bc610f5afadf195e69e5ac12c586b78ebc8901f0",
   "components": [
     {
       "name": "gmp",

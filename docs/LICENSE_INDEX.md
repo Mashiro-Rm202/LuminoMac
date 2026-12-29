@@ -74,3 +74,24 @@
 [uchardet-MPL](../LICENSES/uchardet-MPL.txt) | [uchardet-0.0.8.tar.xz](https://www.freedesktop.org/software/uchardet/releases/uchardet-0.0.8.tar.xz) `COPYING` | `107a29ccdd2d778aa2df5462f85dddfa099059abd22e064e07ec2cc9bafc37cd`
 [uchardet-choice](../LICENSES/uchardet-choice.txt) | [uchardet-0.0.8.tar.xz](https://www.freedesktop.org/software/uchardet/releases/uchardet-0.0.8.tar.xz) `src/uchardet.cpp` 授权段 | `ecee5662ab874693bf13ea0193fb53eac82ac72367d4eea29c9d740390fbe683`
 [yt-dlp-external](../LICENSES/yt-dlp-external.txt) | [上游](https://raw.githubusercontent.com/yt-dlp/yt-dlp/master/LICENSE) | `7e12e5df4bae12cb21581ba157ced20e1986a0508dd10d0e8a4ab9a4cf94e85c`
+
+## 补充文件级声明
+
+从下列固定版本源码提取的许可与版权声明按文件路径分组，相同原文合并。覆盖相关头文件及同一上游包的部分可选实现，实际链接范围见对应源码的 build-evidence/libmpv.link.map。GnuTLS 另附 ARM 汇编文件引用的 lib/accelerated/x86/license.txt。
+
+文件 | 上游归档 | SHA-256
+---|---|---
+[SPIRV-Cross 附加声明](../LICENSES/notices/SPIRV-Cross.txt) | [SPIRV-Cross-6c09849.tar.gz](https://github.com/KhronosGroup/SPIRV-Cross/archive/6c09849fe88c48eaed08413aa022aaa136a3a057.tar.gz) | `33e2e0a5adff916c13c61ef04ac2c057caeafed6604ff985d281732777626573`
+[cereal 附加声明](../LICENSES/notices/cereal.txt) | [cereal-a56bad8.tar.gz](https://github.com/USCiLab/cereal/archive/a56bad8bbb770ee266e930c95d37fff2a5be7fea.tar.gz) | `6a8e6243bd207b6c1335b5a69793b7184f406d2ca9d2c2879fcf2169d3bdaf75`
+[dav1d 附加声明](../LICENSES/notices/dav1d.txt) | [dav1d-1.5.3.tar.bz2](https://code.videolan.org/videolan/dav1d/-/archive/1.5.3/dav1d-1.5.3.tar.bz2) | `b7452cfe2361c066bf49f6fd58716f542d0f1a7b0bea3bf53c65677c34a641ce`
+[ffmpeg 附加声明](../LICENSES/notices/ffmpeg.txt) | [ffmpeg-n9.1.tar.gz](https://github.com/FFmpeg/FFmpeg/archive/refs/tags/n9.1.tar.gz) | `2907e4126fce1dc4a5dfe44bfd518c5b08612cde2c8c2571dd314d3b852a8fd9`
+[freetype 附加声明](../LICENSES/notices/freetype.txt) | [freetype-2.14.3.tar.xz](https://download.savannah.gnu.org/releases/freetype/freetype-2.14.3.tar.xz) | `c5ecf47137320f0644c7438c754b2df04fd057c1f30dc1cce3bd822f5bd1efb7`
+[glslang 附加声明](../LICENSES/notices/glslang.txt) | [glslang-16.2.0.tar.gz](https://github.com/KhronosGroup/glslang/archive/refs/tags/16.2.0.tar.gz) | `0621cc3e665cb0a5609213f7ea94a3d89a01f1b10f27ca246e48c6f064e51a5f`
+[gnutls 附加声明](../LICENSES/notices/gnutls.txt) | [gnutls-3.8.11.tar.xz](https://www.gnupg.org/ftp/gcrypt/gnutls/v3.8/gnutls-3.8.11.tar.xz) | `69aa184a8db5f96c4d2883ed040813951dcd81a4ae2dd56708dcef8c2f497fc0`
+[harfbuzz 附加声明](../LICENSES/notices/harfbuzz.txt) | [harfbuzz-14.2.0.tar.xz](https://github.com/harfbuzz/harfbuzz/releases/download/14.2.0/harfbuzz-14.2.0.tar.xz) | `ad176decd26b7e9919a780da7c7d3ab819f3dcbec2f8dfca64c106a445243250`
+[lcms2 附加声明](../LICENSES/notices/lcms2.txt) | [lcms2-2.17.tar.gz](https://github.com/mm2/Little-CMS/releases/download/lcms2.17/lcms2-2.17.tar.gz) | `816619172262b26506cbf5f2260c23a8122fbce93d4babe5f09e1ee16c3d4b25`
+[libass 附加声明](../LICENSES/notices/libass.txt) | [libass-0.17.5.tar.xz](https://github.com/libass/libass/releases/download/0.17.5/libass-0.17.5.tar.xz) | `b172aafd62b2d9ea5b91090d6db3536f812fcd2a4e592bf586ec86fd2fd71272`
+[libplacebo 附加声明](../LICENSES/notices/libplacebo.txt) | [libplacebo-7.387.0.tar.gz](https://github.com/haasn/libplacebo/archive/refs/tags/v7.387.0.tar.gz) | `bc3452fe6575ae1b46edc70a8978ec8ca7e27c8767ba70b616d4fa71f61437b7`
+[libunibreak 附加声明](../LICENSES/notices/libunibreak.txt) | [libunibreak-6.1.tar.gz](https://github.com/adah1972/libunibreak/releases/download/libunibreak_6_1/libunibreak-6.1.tar.gz) | `204f2a2e41d76977d5ae4c08dfd11414b3d09ccb778e919408b2064a4ea1f58d`
+[mpv 附加声明](../LICENSES/notices/mpv.txt) | [mpv-0.42.0.tar.gz](https://github.com/mpv-player/mpv/archive/refs/tags/v0.42.0.tar.gz) | `2700523729ea7ef9e25e3cff22643e6c04c79007dc5df052ef0200aa266ab363`
+[nettle 附加声明](../LICENSES/notices/nettle.txt) | [nettle-3.10.tar.gz](https://ftpmirror.gnu.org/gnu/nettle/nettle-3.10.tar.gz) | `a882ee6e5c73c2543e823b82b7dc4fde7dbb407a6ed10d6767284a69f45e0976`

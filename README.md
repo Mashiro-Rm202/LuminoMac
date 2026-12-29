@@ -8,12 +8,14 @@
 
 - **系统要求**：Apple Silicon（M1 / M2 / M3 / M4）Mac，macOS 14.0 及以上。内置独立播放引擎与着色器，无需安装 Homebrew 或任何运行依赖。
 - **安装方式**：打开 DMG，将 `Lumino.app` 拖入「Applications（应用程序）」文件夹。
-- **自签名首次打开提示**：本应用为个人开源分发，采用本地临时自签名（未使用 Apple Developer ID 签名与公证）。若 macOS 提示“无法验证开发者”或“已损坏，无法打开”，请先核对官方 Release 页的 SHA-256 校验值，再按以下任一方式放行：
-  - **推荐（终端一条命令清除下载隔离属性）**：
-    ```sh
-    xattr -cr /Applications/Lumino.app
-    ```
-  - **或通过系统设置**：尝试打开被拦截后，前往「系统设置 → 隐私与安全性」底部点击「仍要打开」。
+- **首次打开**采用本地临时签名，未经 Developer ID 签名和 Apple 公证。请先核对发布来源和 SHA-256。仅在确认来源可信且系统提供相应选项时，通过「系统设置 → 隐私与安全性」允许打开。若提示损坏或检测到恶意软件，请停止安装。
+- 本软件使用 FFmpeg（LGPL-3.0-or-later）。请在同一发布页下载文件名包含 Corresponding-Source 的同版本归档，内含依赖、补丁和重建脚本。第三方条款见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+## 1.7.2 更新记录（构建 22）
+
+- 海报按登录凭证隔离，切换系统代理时保留排队中的请求，取消自动连播后不再恢复旧倒计时。
+- B 站和腾讯弹幕单段触及上限时提示内容不完整，继续读取其余分段。限制超长 XML 弹幕，保留后续有效条目。
+- 设置内可查看第三方授权和对应源码。补充文件级声明，校验 Rust 离线依赖的文件路径和内容，清理发布归档的本机身份信息。
 
 ## 1.7.1 更新记录（构建 21）
 
@@ -86,7 +88,7 @@ python3 Scripts/build_libmpv_from_source.py --offline
 CODESIGN_IDENTITY=- bash Scripts/bundle_app.sh --standalone "$PWD/.build/local/Lumino.app"
 ```
 
-生成的 `.build/local/Lumino.app` 使用本地临时签名。也可使用 `Scripts/package_dmg.sh` 生成压缩 DMG，或使用 `python3 Scripts/build_libmpv_from_source.py --archive-only --archive-source <out.tar.gz>` 打包完整对应源码归档。
+生成的 `.build/local/Lumino.app` 使用本地临时签名。发布时请查看[发布检查](docs/RELEASING.md)，安装镜像与完整对应源码应成对提供。也可使用 `Scripts/package_dmg.sh` 生成压缩 DMG，或使用 `python3 Scripts/build_libmpv_from_source.py --archive-only --archive-source <out.tar.gz>` 打包完整对应源码归档。
 
 ## 使用与隐私
 
