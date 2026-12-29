@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#060607">
+  <meta name="referrer" content="no-referrer">
+  <meta name="description" content="Lumino 是一款开源的 macOS 视频播放器。支持 Emby、Jellyfin、本地视频和直播流，内置 HDR 播放、Anime4K 和弹幕。">
+  <title>Lumino — Mac 上的 4K HDR 播放器</title>
+  <link rel="icon" href="./assets/icon.png">
+  <link rel="stylesheet" href="./style.css">
+  <script src="./site.js" defer></script>
+</head>
+<body id="top">
+<svg class="defs" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+  <symbol id="arrow" viewBox="0 0 20 20"><path d="M4 16 16 4M5 4h11v11"/></symbol>
+  <symbol id="down" viewBox="0 0 20 20"><path d="M10 2v11m-4-4 4 4 4-4M3 14v2a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-2"/></symbol>
+  <symbol id="expand" viewBox="0 0 20 20"><path d="M3 8V3h5m4 0h5v5M3 12v5h5m4 0h5v-5"/></symbol>
+  <symbol id="next" viewBox="0 0 20 20"><path d="m7 4 6 6-6 6"/></symbol>
+  <symbol id="cross" viewBox="0 0 20 20"><path d="m4 4 12 12M16 4 4 16"/></symbol>
+</svg>
+<header class="topbar" id="topbar">
+  <div class="wrap topbar-inner">
+    <a class="brand" href="#top" aria-label="Lumino 首页">
+      <img src="./assets/icon.png" width="36" height="36" alt="">Lumino
+    </a>
+    <nav class="nav-links" id="nav" aria-label="主导航">
+      <a href="#library">媒体库</a>
+      <a href="#playback">播放</a>
+      <a href="#danmaku">字幕与弹幕</a>
+      <a href="#faq">常见问题</a>
+      <a href="#download">下载</a>
+    </nav>
+    <div class="topbar-actions">
+      <a class="gh-pill" href="https://github.com/Mashiro-Rm202/LuminoMac">GitHub <svg aria-hidden="true"><use href="#arrow"/></svg></a>
+      <button class="menu-btn" id="menu-btn" type="button" aria-label="打开菜单" aria-expanded="false" aria-controls="nav"><span></span><span></span></button>
+    </div>
+  </div>
+</header>
+<main>
+  <section class="hero" aria-labelledby="hero-title">
+    <div class="wrap hero-inner">
+      <div class="hero-copy">
+        <p class="eyebrow">Lumino <span>1.7.2</span></p>
+        <h1 id="hero-title">Mac 上的开源<br><span>4K HDR</span> 播放器</h1>
+        <p class="lead">连接 Emby 或 Jellyfin，也能直接播放本地视频和直播流。<br>支持杜比视界、Anime4K 和多源弹幕。</p>
+        <div class="hero-actions">
+          <a class="btn-primary" href="https://github.com/Mashiro-Rm202/LuminoMac/releases/download/v1.7.2/Lumino-1.7.2-arm64.dmg">
+            <svg aria-hidden="true"><use href="#down"/></svg>下载 macOS 版
+          </a>
+          <a class="btn-ghost zoom" data-shot="player" href="./assets/player.webp">查看截图 <svg aria-hidden="true"><use href="#expand"/></svg></a>
+        </div>
+        <div class="hero-meta">Apple Silicon <i></i> macOS 14+ <i></i> <a href="#download">安装说明</a></div>
+      </div>
+      <a class="hero-image zoom" data-shot="player" href="./assets/player.webp" aria-label="放大播放窗口截图">
+        <img src="./assets/player.webp" alt="Lumino 播放星空下的雪山，底部显示进度、音量和倍速" width="2560" height="1440" fetchpriority="high">
+      </a>
+    </div>
+    <a class="scroll-cue" href="#library" aria-label="向下查看媒体库"><svg aria-hidden="true"><use href="#next"/></svg></a>
+  </section>
+
+  <section class="band band-alt" id="library">
+    <div class="wrap">
+      <div class="band-head" data-reveal>
+        <div>
+          <p class="eyebrow">01 / Library</p>
+          <h2>媒体库</h2>
+        </div>
+        <p class="band-desc">在首页看最近上架的影片，或从「继续观看」接着看。<br>多个 Emby 或 Jellyfin 账号可以在侧栏切换。</p>
+      </div>
+      <div class="stage-bar" data-reveal>
+        <div class="seg-group" id="library-tabs" role="group" aria-label="媒体库截图">
+          <button type="button" aria-pressed="true" data-shot="library">深色</button>
+          <button type="button" aria-pressed="false" data-shot="light">浅色</button>
+          <button type="button" aria-pressed="false" data-shot="detail">影片详情</button>
+        </div>
+        <button class="open-shot" type="button" aria-label="放大当前媒体库截图">查看大图 <svg aria-hidden="true"><use href="#expand"/></svg></button>
+      </div>
+      <figure class="stage" data-reveal>
+        <a class="stage-frame zoom" id="library-link" href="./assets/library.webp" data-shot="library">
+          <img id="library-img" src="./assets/library.webp" alt="深色媒体库首页，显示精选推荐和继续观看" width="2560" height="1600" loading="lazy">
+        </a>
+      </figure>
+    </div>
+  </section>
+
+  <section class="band" id="playback">
+    <div class="wrap">
+      <div class="feature" data-reveal>
+        <div class="feature-copy">
+          <p class="eyebrow">02 / Playback</p>
+          <h2>播放与选集</h2>
+          <p>按 <kbd>E</kbd> 打开选集面板。一次打开多个本地视频时，这里就是播放列表。</p>
+          <p>用 Emby 或 Jellyfin 追剧时，可以让 Lumino 自动连播，或在片尾提前缓冲下一集。两个选项可以单独开关。</p>
+          <div class="play-tabs seg-group" role="group" aria-label="播放截图">
+            <button type="button" aria-pressed="true" data-shot="queue">播放列表</button>
+            <button type="button" aria-pressed="false" data-shot="settings">画质设置</button>
+          </div>
+        </div>
+        <div class="play-stage">
+          <a class="stage-frame zoom" data-shot="queue" href="./assets/queue.webp">
+            <img src="./assets/queue.webp" alt="播放金色山谷，右侧列出本地播放列表" width="2560" height="1440" loading="lazy">
+          </a>
+        </div>
+      </div>
+      <div class="specs" data-reveal>
+        <div><h3>HDR 与杜比视界</h3><p>支持 HDR10、HLG 和杜比视界片源。高光会随 Mac 屏幕亮度调整，普通显示器上自动映射到 SDR。</p></div>
+        <div><h3>Anime4K 与 CAS</h3><p>动画超分有「性能」和「画质」两档。看实拍影片时，可以试试 CAS 锐化。</p></div>
+        <div><h3>回看与缓存</h3><p>左方向键回退 5 秒，播放栏的按钮回退 10 秒。片段还在缓存里，就不用重新下载。</p></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="band band-alt" id="danmaku">
+    <div class="wrap feature reverse" data-reveal>
+      <div class="feature-copy">
+        <p class="eyebrow">03 / Subtitles</p>
+        <h2>字幕与弹幕</h2>
+        <p>选好常用的字幕语言，下次开播时 Lumino 会优先选用。调出播放栏，字幕会跟着往上移。</p>
+        <p>弹幕可以从 B 站、腾讯视频或弹弹play 兼容接口匹配，也能导入本地 XML 和 JSON 文件。</p>
+        <p>把弹幕限制在上半屏，就能给字幕留出空间。</p>
+      </div>
+      <a class="stage-frame zoom" href="./assets/danmaku.webp" data-shot="danmaku">
+        <img src="./assets/danmaku.webp" width="2560" height="1440" loading="lazy" alt="弹幕面板中的字体、不透明度、滚动时长和显示区域">
+      </a>
+    </div>
+  </section>
+
+  <section class="band" id="faq">
+    <div class="wrap faq-layout">
+      <div class="faq-head" data-reveal>
+        <p class="eyebrow">04 / FAQ</p>
+        <h2>常见问题</h2>
+        <a href="./guide.html" class="text-link">使用指南 <svg aria-hidden="true"><use href="#arrow"/></svg></a>
+      </div>
+      <div class="faq-list" data-reveal>
+        <details>
+          <summary>只看本地视频，需要登录吗？</summary>
+          <p>不用。把视频拖进窗口，或者按 <kbd>⌘ O</kbd> 选文件。按 <kbd>⌘ ⇧ O</kbd> 可以打开网络直链和直播地址。部分网页视频需要另装 yt-dlp。</p>
+        </details>
+        <details>
+          <summary>下一集会提前加载多少？</summary>
+          <p>大约 10 秒，最多 64 MiB。在设置里打开「片尾预加载下一集」，本集还剩 30 秒时就会开始缓冲。这个功能适用于部分 Emby 和 Jellyfin 直连片源。</p>
+        </details>
+        <details>
+          <summary>怎么用键盘调倍速？</summary>
+          <p>点击播放栏的倍速数字，打开「倍速快捷键」。按 <kbd>A</kbd> 减慢 0.1 倍，按 <kbd>D</kbd> 加快 0.1 倍。按 <kbd>S</kbd> 回到原速，再按一次切回上次的倍速。关闭倍速快捷键后，<kbd>D</kbd> 恢复为弹幕开关。</p>
+        </details>
+        <details>
+          <summary>可以关掉联网匹配，只看本地弹幕吗？</summary>
+          <p>可以。在弹幕面板里选「仅本地」，点「导入文件」。首次联网匹配前，Lumino 会询问是否允许把片名、集号或搜索词发给选中的弹幕服务。</p>
+        </details>
+        <details>
+          <summary>观看记录保存在哪里？</summary>
+          <p>保存在这台 Mac 上。连接 Emby 或 Jellyfin 后，播放进度也会同步到对应的服务器。账号、备份和钥匙串的说明见<a href="./guide.html#使用与隐私">使用与隐私</a>。</p>
+        </details>
+      </div>
+    </div>
+  </section>
+
+  <section class="band band-alt" id="download">
+    <div class="wrap download-layout" data-reveal>
+      <div>
+        <p class="eyebrow">05 / Download</p>
+        <h2>下载 Lumino</h2>
+        <p class="band-desc">1.7.2　·　Apple Silicon　·　macOS 14+</p>
+        <div class="download-actions">
+          <a class="btn-primary" href="https://github.com/Mashiro-Rm202/LuminoMac/releases/download/v1.7.2/Lumino-1.7.2-arm64.dmg">
+            <svg aria-hidden="true"><use href="#down"/></svg>下载 DMG · 20.8 MB
+          </a>
+          <a class="text-link" href="https://github.com/Mashiro-Rm202/LuminoMac/releases/tag/v1.7.2">更新记录 <svg aria-hidden="true"><use href="#arrow"/></svg></a>
+        </div>
+      </div>
+      <div class="install">
+        <h3>安装与首次打开</h3>
+        <p>打开 DMG，把 Lumino 拖进「应用程序」。播放引擎已内置，无需安装 Homebrew。</p>
+        <p>当前版本尚未经过 Apple 公证。遇到「无法验证开发者」的提示时，见<a href="./guide.html#首次打开">首次打开说明</a>。</p>
+        <details>
+          <summary>核对安装包的 SHA-256</summary>
+          <div class="hash-row">
+            <code id="digest">29eeb710366338f39d1fa6f7d2fb3fd0f1a157973ecb233a7c072b498c75ff63</code>
+            <button class="copy-btn" type="button" aria-live="polite">复制</button>
+          </div>
+        </details>
+        <div class="dev-links">
+          <a href="https://github.com/Mashiro-Rm202/LuminoMac/releases/download/v1.7.2/Lumino-1.7.2-Corresponding-Source.tar.gz">1.7.2 完整对应源码</a>
+          <a href="./guide.html#本地从源码构建">构建指南</a>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+<footer class="footer">
+  <div class="wrap footer-inner">
+    <a class="brand" href="#top"><img src="./assets/icon.png" width="30" height="30" alt="">Lumino</a>
+    <div class="footer-links">
+      <a href="https://github.com/Mashiro-Rm202/LuminoMac/blob/main/LICENSE">GPL-3.0-or-later</a>
+      <a href="https://github.com/Mashiro-Rm202/LuminoMac/blob/main/THIRD_PARTY_NOTICES.md">第三方声明</a>
+      <a href="./credits.html">图片来源</a>
+      <a href="https://github.com/Mashiro-Rm202/LuminoMac">GitHub ↗</a>
+    </div>
+  </div>
+</footer>
+<dialog class="lightbox" id="lightbox" aria-label="界面截图">
+  <div class="viewer-bar">
+    <div class="viewer-title" aria-live="polite"><span id="count"></span><strong id="shot-title"></strong></div>
+    <div class="tools">
+      <button type="button" id="prev" aria-label="上一张"><svg aria-hidden="true"><use href="#next"/></svg></button>
+      <button type="button" id="next-shot" aria-label="下一张"><svg aria-hidden="true"><use href="#next"/></svg></button>
+      <button type="button" id="close" aria-label="关闭预览" autofocus><svg aria-hidden="true"><use href="#cross"/></svg></button>
+    </div>
+  </div>
+  <div class="canvas"><img id="large" alt="点击放大截图"></div>
+</dialog>
+</body></html>
