@@ -831,8 +831,8 @@ struct PlaybackRequest: Identifiable, Equatable {
 }
 
 enum LuminoVersion {
-    static let fallback = "1.7.0"
-    static let build = 20
+    static let fallback = "1.7.1"
+    static let build = 21
     static var current: String {
         (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)
             .flatMap { $0.isEmpty ? nil : $0 } ?? fallback

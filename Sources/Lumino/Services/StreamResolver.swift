@@ -3,6 +3,14 @@ import CFNetwork
 import Darwin
 
 enum SystemProxyDetector {
+    private static func formatProxyHost(_ host: String) -> String {
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.contains(":") && !trimmed.hasPrefix("[") {
+            return "[\(trimmed)]"
+        }
+        return trimmed
+    }
+
     /// Returns the active HTTP/HTTPS/SOCKS proxy URL from environment variables or macOS system network settings.
     nonisolated static func currentProxyURL() -> String? {
         let env = ProcessInfo.processInfo.environment
@@ -19,17 +27,17 @@ enum SystemProxyDetector {
         if (raw[kCFNetworkProxiesHTTPEnable as String] as? NSNumber)?.boolValue == true,
            let host = raw[kCFNetworkProxiesHTTPProxy as String] as? String, !host.isEmpty,
            let port = raw[kCFNetworkProxiesHTTPPort as String] as? NSNumber, port.intValue > 0 {
-            return "http://\(host):\(port.intValue)"
+            return "http://\(formatProxyHost(host)):\(port.intValue)"
         }
         if (raw[kCFNetworkProxiesHTTPSEnable as String] as? NSNumber)?.boolValue == true,
            let host = raw[kCFNetworkProxiesHTTPSProxy as String] as? String, !host.isEmpty,
            let port = raw[kCFNetworkProxiesHTTPSPort as String] as? NSNumber, port.intValue > 0 {
-            return "http://\(host):\(port.intValue)"
+            return "http://\(formatProxyHost(host)):\(port.intValue)"
         }
         if (raw[kCFNetworkProxiesSOCKSEnable as String] as? NSNumber)?.boolValue == true,
            let host = raw[kCFNetworkProxiesSOCKSProxy as String] as? String, !host.isEmpty,
            let port = raw[kCFNetworkProxiesSOCKSPort as String] as? NSNumber, port.intValue > 0 {
-            return "socks5://\(host):\(port.intValue)"
+            return "socks5://\(formatProxyHost(host)):\(port.intValue)"
         }
         return nil
     }
@@ -38,11 +46,16 @@ enum SystemProxyDetector {
         guard let proxy = proxy?.trimmingCharacters(in: .whitespacesAndNewlines), !proxy.isEmpty else {
             return nil
         }
-        let lower = proxy.lowercased()
-        if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
-            return proxy
+        guard !proxy.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7f }) else {
+            return nil
         }
-        return nil
+        guard let parsed = URL(string: proxy),
+              let scheme = parsed.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = parsed.host, !host.isEmpty else {
+            return nil
+        }
+        return proxy
     }
 
     nonisolated static func isLANHost(_ host: String) -> Bool {
@@ -61,22 +74,61 @@ enum SystemProxyDetector {
             .components(separatedBy: "%")[0]
     }
 
-    private static func address(_ host: String) -> [UInt8]? {
+    private static func addresses(_ host: String) -> [[UInt8]] {
+        var result: [[UInt8]] = []
         var v4 = in_addr()
-        if inet_pton(AF_INET, host, &v4) == 1 { return withUnsafeBytes(of: v4) { Array($0) } }
-        var v6 = in6_addr()
-        guard inet_pton(AF_INET6, host, &v6) == 1 else { return nil }
-        let bytes = withUnsafeBytes(of: v6) { Array($0) }
-        if bytes.prefix(10).allSatisfy({ $0 == 0 }), bytes[10] == 255, bytes[11] == 255 {
-            return Array(bytes.suffix(4))
+        if inet_pton(AF_INET, host, &v4) == 1 {
+            result.append(withUnsafeBytes(of: v4) { Array($0) })
         }
-        return bytes
+        // Darwin's getaddrinfo/CFNetwork also resolves shortened/hex/octal IPv4 literals via inet_aton
+        // (e.g. 127.1, 0x7f.0.0.1, 0177.0.0.1, 169.254.43518). Classify every interpretation conservatively.
+        var v4Aton = in_addr()
+        if !host.isEmpty && !host.contains(where: { $0.isWhitespace }) && inet_aton(host, &v4Aton) == 1 {
+            let atonBytes = withUnsafeBytes(of: v4Aton) { Array($0) }
+            if !result.contains(atonBytes) {
+                result.append(atonBytes)
+            }
+        }
+        var v6 = in6_addr()
+        if inet_pton(AF_INET6, host, &v6) == 1 {
+            let bytes = withUnsafeBytes(of: v6) { Array($0) }
+            let mapped = (bytes.prefix(10).allSatisfy({ $0 == 0 }) && bytes[10] == 255 && bytes[11] == 255)
+                ? Array(bytes.suffix(4))
+                : bytes
+            if !result.contains(mapped) {
+                result.append(mapped)
+            }
+        }
+        return result
+    }
+
+    private static func address(_ host: String) -> [UInt8]? {
+        addresses(host).first
+    }
+
+    private static func isLoopbackBytes(_ bytes: [UInt8]) -> Bool {
+        bytes.count == 4 ? bytes[0] == 127 : (bytes.dropLast().allSatisfy { $0 == 0 } && bytes.last == 1)
+    }
+
+    private static func isPrivateOrSpecialBytes(_ bytes: [UInt8], unicastOnly: Bool) -> Bool {
+        if isLoopbackBytes(bytes) { return true }
+        if bytes.count == 4 {
+            if bytes[0] == 0 || bytes[0] >= 224 { return !unicastOnly }
+            return (bytes[0] == 100 && (64...127).contains(bytes[1]))
+                || (bytes[0] == 169 && bytes[1] == 254)
+                || isLANHost(bytes.map(String.init).joined(separator: "."))
+        }
+        if bytes[0] == 0xff || bytes.allSatisfy({ $0 == 0 }) { return !unicastOnly }
+        return bytes[0] & 0xfe == 0xfc || (bytes[0] == 0xfe && bytes[1] & 0xc0 == 0x80)
     }
 
     static func isLoopback(_ host: String) -> Bool {
         let name = normalized(host)
-        guard let bytes = address(name) else { return name == "localhost" }
-        return bytes.count == 4 ? bytes[0] == 127 : bytes.dropLast().allSatisfy { $0 == 0 } && bytes.last == 1
+        let parsed = addresses(name)
+        if !parsed.isEmpty {
+            return parsed.contains(where: isLoopbackBytes)
+        }
+        return name == "localhost"
     }
 
     static func needsHTTPWarning(_ url: URL?) -> Bool {
@@ -89,17 +141,31 @@ enum SystemProxyDetector {
         let name = normalized(host)
         guard !name.isEmpty, !name.contains(where: { $0.isWhitespace }) else { return false }
         if isLoopback(name) || isLANHost(name) || name.hasSuffix(".localhost") { return true }
-        guard let bytes = address(name) else {
+        let parsed = addresses(name)
+        guard !parsed.isEmpty else {
             return !name.hasPrefix("-") && !name.hasSuffix("-") &&
                 name.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" }
         }
-        if bytes.count == 4 {
-            if bytes[0] == 0 || bytes[0] >= 224 { return !unicastOnly }
-            return (bytes[0] == 100 && (64...127).contains(bytes[1]))
-                || (bytes[0] == 169 && bytes[1] == 254) || isLANHost(bytes.map(String.init).joined(separator: "."))
+        // If inet_pton and inet_aton disagree (e.g. octal 0177.0.0.1 vs decimal 177.0.0.1), treat any private
+        // interpretation as private/untrusted so SSRF boundaries can never be bypassed.
+        return parsed.contains { isPrivateOrSpecialBytes($0, unicastOnly: unicastOnly) }
+    }
+
+    /// Rejects non-HTTP(S) URLs, embedded credentials, and public-origin -> private/loopback target SSRF hops.
+    static func isAllowedRemoteTarget(_ target: URL, from origin: URL?) -> Bool {
+        guard let scheme = target.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let targetHost = target.host, !targetHost.isEmpty,
+              target.user == nil, target.password == nil else {
+            return false
         }
-        if bytes[0] == 0xff || bytes.allSatisfy({ $0 == 0 }) { return !unicastOnly }
-        return bytes[0] & 0xfe == 0xfc || (bytes[0] == 0xfe && bytes[1] & 0xc0 == 0x80)
+        if isLocalOrPrivateHost(targetHost) {
+            guard let originHost = origin?.host, !originHost.isEmpty,
+                  isLocalOrPrivateHost(originHost) else {
+                return false
+            }
+        }
+        return true
     }
 
     static func bypassesProxy(_ url: URL, exceptions: [String]? = nil) -> Bool {
@@ -485,15 +551,36 @@ enum StreamResolver {
             }
             var stdoutData = Data()
             var stderrData = Data()
+            var timeoutTimer: DispatchSourceTimer?
 
             init(_ process: Process) {
                 self.process = process
             }
 
+            func armTimeout(seconds: Double) {
+                let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+                timer.schedule(deadline: .now() + seconds)
+                timer.setEventHandler { [weak self] in
+                    self?.terminateIfRunning(timedOut: true)
+                }
+                lock.lock()
+                if finished {
+                    lock.unlock()
+                    timer.cancel()
+                    return
+                }
+                timeoutTimer = timer
+                lock.unlock()
+                timer.resume()
+            }
+
             func markFinished() {
                 lock.lock()
                 finished = true
+                let timer = timeoutTimer
+                timeoutTimer = nil
                 lock.unlock()
+                timer?.cancel()
             }
 
             func terminateIfRunning(timedOut: Bool = false, cancelled: Bool = false) {
@@ -582,15 +669,18 @@ enum StreamResolver {
                     group.leave()
                 }
 
-                // 30-second hard timeout
-                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 30.0) {
-                    box.terminateIfRunning(timedOut: true)
-                }
+                // 30-second hard timeout (cancelled immediately on normal process exit so box/buffers aren't retained)
+                box.armTimeout(seconds: 30.0)
 
                 DispatchQueue.global(qos: .userInitiated).async {
                     process.waitUntilExit()
                     box.markFinished()
-                    group.wait()
+                    // Bounded wait: if an orphaned grandchild inherited the pipe write FD, close read ends so drain unblocks.
+                    if group.wait(timeout: .now() + 1.0) == .timedOut {
+                        try? stdoutPipe.fileHandleForReading.close()
+                        try? stderrPipe.fileHandleForReading.close()
+                        _ = group.wait(timeout: .now() + 1.0)
+                    }
 
                     box.lock.lock()
                     let timedOut = box.timedOut
@@ -598,6 +688,8 @@ enum StreamResolver {
                     let exceededLimit = box.exceededLimit
                     let outData = box.stdoutData
                     let errData = box.stderrData
+                    box.stdoutData = Data()
+                    box.stderrData = Data()
                     box.lock.unlock()
 
                     if cancelled {
@@ -710,7 +802,15 @@ enum StreamResolver {
             throw StreamResolverError.noPlayableURL
         }
         _ = try validateURL(finalVideoURL.absoluteString)
-        if let audioURL { _ = try validateURL(audioURL.absoluteString) }
+        guard SystemProxyDetector.isAllowedRemoteTarget(finalVideoURL, from: sourceURL) else {
+            throw StreamResolverError.ytDlpFailed("解析出的媒体地址跨越了公网到内网的安全边界，已阻止访问。")
+        }
+        if let audioURL {
+            _ = try validateURL(audioURL.absoluteString)
+            guard SystemProxyDetector.isAllowedRemoteTarget(audioURL, from: sourceURL) else {
+                throw StreamResolverError.ytDlpFailed("解析出的音频地址跨越了公网到内网的安全边界，已阻止访问。")
+            }
+        }
 
         if let overrideReferer = sanitizeHeaderValue(overrideReferer) {
             setHeaderCaseInsensitive(&mergedHeaders, key: "Referer", value: overrideReferer)
@@ -726,7 +826,7 @@ enum StreamResolver {
         let direct = SystemProxyDetector.bypassesProxy(finalVideoURL)
             || audioURL.map { SystemProxyDetector.bypassesProxy($0) } == true
 
-        let subtitles = extractPreferredSubtitles(from: json, headers: mergedHeaders)
+        let subtitles = extractPreferredSubtitles(from: json, sourceURL: sourceURL, headers: mergedHeaders)
 
         return ResolvedRemoteStream(
             title: title,
@@ -743,6 +843,7 @@ enum StreamResolver {
 
     nonisolated private static func extractPreferredSubtitles(
         from json: [String: Any],
+        sourceURL: URL,
         headers: [String: String]
     ) -> [ExternalSubtitleTrack] {
         guard let subtitlesDict = json["subtitles"] as? [String: [[String: Any]]], !subtitlesDict.isEmpty else {
@@ -796,8 +897,7 @@ enum StreamResolver {
             guard let trackDict = chosen,
                   let urlStr = trackDict["url"] as? String,
                   let subURL = URL(string: urlStr),
-                  let scheme = subURL.scheme?.lowercased(),
-                  scheme == "http" || scheme == "https" else {
+                  SystemProxyDetector.isAllowedRemoteTarget(subURL, from: sourceURL) else {
                 continue
             }
             let displayName = (trackDict["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)

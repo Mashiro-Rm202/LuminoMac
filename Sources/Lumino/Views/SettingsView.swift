@@ -6,6 +6,8 @@ struct SettingsView: View {
 
     @State private var cacheSizeText: String = "计算中..."
     @State private var isClearingCache: Bool = false
+    @State private var detectedHTTPProxy: String? = nil
+    @State private var shaderReady: Bool = false
     @State private var confirmCredentialChange = false
     @State private var newBlacklistKeyword: String = ""
     @State private var newRegex = ""
@@ -456,8 +458,6 @@ struct SettingsView: View {
 
                 // Network Proxy & Diagnostics
                 settingsCard(title: "网络代理与诊断", icon: "network") {
-                    let detectedHTTPProxy = SystemProxyDetector.mpvCompatibleHTTPProxy(SystemProxyDetector.currentProxyURL())
-
                     Toggle(isOn: Binding(
                         get: { store.preferences.embyUseSystemProxy },
                         set: { enabled in
@@ -465,6 +465,7 @@ struct SettingsView: View {
                             if enabled {
                                 store.preferences.embyAutoFallbackToSystemProxy = false
                             }
+                            detectedHTTPProxy = SystemProxyDetector.mpvCompatibleHTTPProxy(SystemProxyDetector.currentProxyURL())
                         }
                     )) {
                         VStack(alignment: .leading, spacing: 2) {
@@ -584,7 +585,6 @@ struct SettingsView: View {
                                 .foregroundStyle(palette.secondaryText)
                         }
                         Spacer()
-                        let shaderReady = Anime4KManager.locateShaderDirectory() != nil
                         Text(shaderReady ? "Anime4K 着色器就绪" : "未找到着色器")
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundStyle(shaderReady ? palette.success : palette.warning)
@@ -598,6 +598,8 @@ struct SettingsView: View {
             .frame(maxWidth: 840, alignment: .leading)
         }
         .task {
+            detectedHTTPProxy = SystemProxyDetector.mpvCompatibleHTTPProxy(SystemProxyDetector.currentProxyURL())
+            shaderReady = Anime4KManager.locateShaderDirectory() != nil
             cacheSizeText = await LuminoImageCache.shared.diskCacheSizeStringAsync()
         }
         .onChange(of: store.preferences) { _, _ in

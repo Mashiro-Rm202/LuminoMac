@@ -20,6 +20,10 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         --build-only)
+            if [[ $# -lt 2 ]]; then
+                echo "ERROR: --build-only requires an output path" >&2
+                exit 1
+            fi
             BUILD_ONLY_OUT="$2"
             shift 2
             ;;
@@ -52,8 +56,14 @@ test -f "$inc_dir/mpv/client.h"
 sources=()
 while IFS= read -r -d '' file; do sources+=("$file"); done < <(find Sources/Lumino -name '*.swift' -print0)
 ln -s "$mpv" "$work/libmpv.dylib"
-sdk="/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk"
-if [[ ! -d "$sdk" ]]; then sdk="$(xcrun --show-sdk-path)"; fi
+sdk="${SDKROOT:-}"
+if [[ -z "$sdk" || ! -d "$sdk" ]]; then
+    if [[ -d "/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk" ]]; then
+        sdk="/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk"
+    else
+        sdk="$(xcrun --show-sdk-path)"
+    fi
+fi
 test_args=(-D LUMINO_CHECKS Tests/Regression.swift Tests/DanmakuRegression.swift)
 if [[ "$MODE" == "network" ]]; then test_args=(-D LUMINO_CHECKS Tests/NetworkCheck.swift); fi
 if [[ "$MODE" == "render" ]]; then test_args=(-D LUMINO_RENDER_CHECKS Tests/RenderCheck.swift); fi

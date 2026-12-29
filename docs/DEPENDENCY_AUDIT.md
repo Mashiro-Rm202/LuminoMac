@@ -1,8 +1,8 @@
-# 全量源码自编译依赖许可审计（v1.7.0）
+# 全量源码自编译依赖许可审计（v1.7.1）
 
 2026-12-29 · Apple Silicon / macOS 14.0+ · [源码清单](../Scripts/source-deps.json) · [构建证据](BUILD_EVIDENCE.md) · [授权原文索引](LICENSE_INDEX.md) · [发布检查](RELEASING.md)
 
-**结论：本版本（v1.7.0 / Build 20）内置播放引擎 `libmpv.2.dylib` 已 100% 由经 SHA-256 固定的官方上游源码包离线自编译生成，不再包含任何 MPVKit 预编译 XCFramework，且随 GitHub Release 同页免费提供完整对应源码归档（`Lumino-1.7.0-Corresponding-Source.tar.gz`），满足 GPL-3.0-or-later 组合二进制分发条件。**
+**结论：本版本（v1.7.1 / Build 21）内置播放引擎 `libmpv.2.dylib` 已 100% 由经 SHA-256 固定的官方上游源码包离线自编译生成，不再包含任何 MPVKit 预编译 XCFramework，且随 GitHub Release 同页免费提供完整对应源码归档（`Lumino-1.7.1-Corresponding-Source.tar.gz`），满足 GPL-3.0-or-later 组合二进制分发条件。**
 
 相比此前依赖 MPVKit 1.1.1 的方案，本次从源码构建永久移除了 6 个 Lumino 不需要或存在溯源缺口的组件：`uavs3d`、`LuaJIT`、`libbluray`/`libudfread`、`OpenSSL`（改由单一 `GnuTLS` 承担全部 TLS）、`shaderc` 与 `abseil`（`libplacebo` 直接链接原生 `glslang 16.2.0`），并将窗口实时缩放逻辑从二进制 `ld -r -alias` 改写为公开透明的源码补丁（`Scripts/patches/mpv-moltenvk-context.patch`）。
 
@@ -51,7 +51,7 @@ Lumino 整体按 **GPL-3.0-or-later** 分发，组合内置静态链接的第三
 
 `anyhow 1.0.98`、`bitvec 1.0.1`、`bitvec_helpers 3.1.6`、`bitstream-io 2.6.0`、`crc 3.3.0`、`crc-catalog 2.4.0`、`funty 2.0.0`、`libc 0.2.172`、`radium 0.7.0`、`tap 1.0.1`、`tinyvec 1.9.0`、`wyz 0.5.1`。
 
-工具链标准库采用稳定版 `rustc 1.101.0`（保留 [Rust-MIT](../LICENSES/Rust-MIT.txt)、[Rust-Apache](../LICENSES/Rust-Apache.txt) 及标准库回溯依赖 `addr2line`、`gimli`、`hashbrown`、`memchr`、`miniz_oxide`、`object`、`rustc-demangle` 许可文本）。所有 vendored crate 源码完整随附于对应源码包的 `upstream-sources/libdovi-3.3.2-vendor.tar.gz`。
+工具链标准库采用稳定版 `rustc 1.101.0`（保留 [Rust-MIT](../LICENSES/Rust-MIT.txt)、[Rust-Apache](../LICENSES/Rust-Apache.txt) 及标准库回溯依赖 `addr2line 0.27.1`、`gimli 0.34.0`、`hashbrown 0.17.1`、`memchr 2.8.3`、`miniz_oxide 0.9.1`、`object 0.39.1`、`rustc-demangle 0.1.28` 许可文本）。所有 vendored crate 源码完整随附于对应源码包的 `upstream-sources/libdovi-3.3.2-vendor.tar.gz`。
 
 ## 本项目源码补丁清单
 

@@ -1,8 +1,9 @@
 // swift-tools-version: 5.10
 import PackageDescription
 
-let mpvIncludeDirectory = Context.environment["LUMINO_INCLUDE_DIR"] ?? ".build/mpvkit-arm64/include"
-let mpvLibraryDirectory = Context.environment["LUMINO_LINK_DIR"] ?? ".build/mpvkit-arm64"
+let packageDir = Context.packageDirectory
+let mpvIncludeDirectory = Context.environment["LUMINO_INCLUDE_DIR"] ?? "\(packageDir)/.build/source-mpv-arm64/include"
+let mpvLibraryDirectory = Context.environment["LUMINO_LINK_DIR"] ?? "\(packageDir)/.build/source-mpv-arm64"
 
 let package = Package(
     name: "Lumino",

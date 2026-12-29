@@ -107,7 +107,7 @@ struct PosterMediaCard: View {
             .clipShape(RoundedRectangle(cornerRadius: LuminoMetrics.cornerRadius, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: LuminoMetrics.cornerRadius, style: .continuous)
-                    .strokeBorder(isHovered ? Color.white.opacity(palette.isDark ? 0.34 : 0.0) : palette.border, lineWidth: isHovered ? 1.25 : 0.75)
+                    .strokeBorder(isHovered ? (palette.isDark ? Color.white.opacity(0.34) : palette.borderStrong) : palette.border, lineWidth: isHovered ? 1.25 : 0.75)
             )
             // Apply expensive offscreen shadow only on the single hovered card to keep large library scrolling at 60/120fps
             .shadow(color: isHovered ? palette.shadow : .clear, radius: isHovered ? 14 : 0, x: 0, y: isHovered ? 8 : 0)
@@ -245,7 +245,7 @@ struct ResumeLandscapeCard: View {
             .clipShape(RoundedRectangle(cornerRadius: LuminoMetrics.cornerRadius, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: LuminoMetrics.cornerRadius, style: .continuous)
-                    .strokeBorder(isHovered ? Color.white.opacity(palette.isDark ? 0.34 : 0.0) : palette.border, lineWidth: isHovered ? 1.25 : 0.75)
+                    .strokeBorder(isHovered ? (palette.isDark ? Color.white.opacity(0.34) : palette.borderStrong) : palette.border, lineWidth: isHovered ? 1.25 : 0.75)
             )
             .shadow(color: isHovered ? palette.shadow : .clear, radius: isHovered ? 14 : 0, x: 0, y: isHovered ? 8 : 0)
             .scaleEffect(isHovered ? 1.02 : 1.0)

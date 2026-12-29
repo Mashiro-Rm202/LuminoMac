@@ -80,7 +80,20 @@ final class CredentialVault {
     private var known: [UUID: Secrets] = [:]
     init(_ storage: CredentialStorage) { self.storage = storage }
 
+    private struct CredentialRefOnly: Decodable {
+        let credentialID: UUID?
+    }
+
+    func verify(_ snapshot: PersistedStore) throws {
+        var copy = snapshot
+        try hydrate(&copy, remember: false)
+    }
+
     func hydrate(_ snapshot: inout PersistedStore) throws {
+        try hydrate(&snapshot, remember: true)
+    }
+
+    private func hydrate(_ snapshot: inout PersistedStore, remember: Bool) throws {
         guard snapshot.schemaVersion == 3 else { return }
         guard let id = snapshot.credentialID else { throw CredentialError.mismatch }
         let secrets: Secrets
@@ -101,7 +114,9 @@ final class CredentialVault {
             guard Login(snapshot.servers[index]) == expected else { throw CredentialError.mismatch }
         }
         snapshot.preferences.danmaku.appSecret = secrets.appSecret
-        known[id] = secrets
+        if remember {
+            known[id] = secrets
+        }
     }
 
     func prepare(_ snapshot: PersistedStore) throws -> PersistedStore {
@@ -132,10 +147,21 @@ final class CredentialVault {
         let stale = known.keys.filter { $0 != snapshot.credentialID }
         guard !stale.isEmpty else { return }
         defer { for id in stale { known.removeValue(forKey: id) } }
-        guard let files = try? FileManager.default.contentsOfDirectory(atPath: directory.path),
-              !files.contains(where: { $0.hasPrefix("store.") && $0.hasSuffix(".json") &&
-                  $0 != "store.json" && $0 != "store.backup.json" }) else { return }
-        for id in stale {
+        guard let files = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return }
+        var preservedIDs = Set<UUID>()
+        for name in files where name.hasPrefix("store.") && name.hasSuffix(".json")
+            && name != "store.json" && name != "store.backup.json" {
+            let fileURL = directory.appendingPathComponent(name)
+            guard let data = try? Data(contentsOf: fileURL),
+                  let parsed = try? JSONDecoder().decode(CredentialRefOnly.self, from: data) else {
+                // Conservatively avoid pruning if any recovery copy cannot be inspected.
+                return
+            }
+            if let refID = parsed.credentialID {
+                preservedIDs.insert(refID)
+            }
+        }
+        for id in stale where !preservedIDs.contains(id) {
             storage.remove(id)
         }
     }

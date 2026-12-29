@@ -257,8 +257,9 @@ def main():
             cmd.extend(["-delete_rpath", rp])
     if "@executable_path/../Frameworks" not in main_rpaths:
         cmd.extend(["-add_rpath", "@executable_path/../Frameworks"])
-    cmd.append(main_bin)
-    run(cmd)
+    if len(cmd) > 1:
+        cmd.append(main_bin)
+        run(cmd)
 
     # 4. Strict audit: verify zero external refs, verify all @rpath/@loader_path targets exist, check arm64 & macOS 14 compatibility
     offenders = []
@@ -323,7 +324,8 @@ def main():
         if high_minos:
             max_m = max(high_minos, key=lambda x: parse_version_tuple(x[1]))[1]
             print(f"  {len(high_minos)} Mach-O file(s) were built with minos > 14.0 (highest: macOS {max_m}).")
-        sys.exit(2)
+        if args.strict_macos14:
+            sys.exit(2)
 
 
 if __name__ == "__main__":

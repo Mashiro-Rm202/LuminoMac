@@ -77,7 +77,7 @@ diff --git a/video/out/vulkan/context_moltenvk.m b/video/out/vulkan/context_molt
 new file mode 100644
 --- /dev/null
 +++ b/video/out/vulkan/context_moltenvk.m
-@@ -0,0 +1,111 @@
+@@ -0,0 +1,113 @@
 +/*
 + * This file is part of mpv.
 + * Based on MPVKit's MoltenVK context patch (LGPL-2.1-or-later), with Lumino
@@ -97,6 +97,7 @@ new file mode 100644
 + * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
 + */
 +
++#include <math.h>
 +#include <CoreGraphics/CoreGraphics.h>
 +#include <QuartzCore/CAMetalLayer.h>
 +#include <MoltenVK/mvk_vulkan.h>
@@ -163,8 +164,9 @@ new file mode 100644
 +{
 +    struct priv *p = ctx->priv;
 +    CGSize s = p->layer.drawableSize;
-+    ra_vk_ctx_resize(ctx, s.width, s.height);
-+    return true;
++    if (s.width <= 0 || s.height <= 0)
++        return false;
++    return ra_vk_ctx_resize(ctx, (int)llround(s.width), (int)llround(s.height));
 +}
 +
 +static int moltenvk_control(struct ra_ctx *ctx, int *events, int request, void *arg)

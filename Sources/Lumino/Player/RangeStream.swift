@@ -5,6 +5,32 @@ import CLibMPV
 // Registered once per mpv handle. Never call back into mpv from a stream callback.
 // Only the current, opaque URI can claim the reader. No credentials in mpv paths.
 final class RangeStreamRegistry: @unchecked Sendable {
+    private static let handleLock = NSLock()
+    private static var handles: [UInt: RangeStream] = [:]
+    private static var nextHandle: UInt = 1
+
+    private static func registerHandle(_ reader: RangeStream) -> UnsafeMutableRawPointer? {
+        let token: UInt = handleLock.withLock {
+            let id = nextHandle
+            nextHandle = nextHandle == UInt.max ? 1 : nextHandle + 1
+            handles[id] = reader
+            return id
+        }
+        return UnsafeMutableRawPointer(bitPattern: token)
+    }
+
+    private static func lookupHandle(_ ptr: UnsafeMutableRawPointer?) -> RangeStream? {
+        guard let ptr else { return nil }
+        let token = UInt(bitPattern: ptr)
+        return handleLock.withLock { handles[token] }
+    }
+
+    private static func removeHandle(_ ptr: UnsafeMutableRawPointer?) -> RangeStream? {
+        guard let ptr else { return nil }
+        let token = UInt(bitPattern: ptr)
+        return handleLock.withLock { handles.removeValue(forKey: token) }
+    }
+
     private let lock = NSLock()
     private var current: (String, RangeStream)?
     private var installed = false
@@ -14,26 +40,25 @@ final class RangeStreamRegistry: @unchecked Sendable {
             guard let context, let uri, let info else { return Int32(MPV_ERROR_LOADING_FAILED.rawValue) }
             let owner = Unmanaged<RangeStreamRegistry>.fromOpaque(context).takeUnretainedValue()
             guard let reader = owner.claim(String(cString: uri)) else { return Int32(MPV_ERROR_LOADING_FAILED.rawValue) }
-            info.pointee.cookie = Unmanaged.passRetained(reader).toOpaque()
+            guard let cookie = RangeStreamRegistry.registerHandle(reader) else { return Int32(MPV_ERROR_LOADING_FAILED.rawValue) }
+            info.pointee.cookie = cookie
             info.pointee.read_fn = { ptr, buf, size in
-                guard let ptr, let buf else { return -1 }
-                return Unmanaged<RangeStream>.fromOpaque(ptr).takeUnretainedValue().read(buf, size)
+                guard let buf, let reader = RangeStreamRegistry.lookupHandle(ptr) else { return -1 }
+                return reader.read(buf, size)
             }
             info.pointee.seek_fn = { ptr, offset in
-                guard let ptr else { return -1 }
-                return Unmanaged<RangeStream>.fromOpaque(ptr).takeUnretainedValue().seek(offset)
+                guard let reader = RangeStreamRegistry.lookupHandle(ptr) else { return -1 }
+                return reader.seek(offset)
             }
             info.pointee.size_fn = { ptr in
-                guard let ptr else { return -1 }
-                return Unmanaged<RangeStream>.fromOpaque(ptr).takeUnretainedValue().size()
+                guard let reader = RangeStreamRegistry.lookupHandle(ptr) else { return -1 }
+                return reader.size()
             }
             info.pointee.cancel_fn = { ptr in
-                guard let ptr else { return }
-                Unmanaged<RangeStream>.fromOpaque(ptr).takeUnretainedValue().cancel()
+                RangeStreamRegistry.lookupHandle(ptr)?.cancel()
             }
             info.pointee.close_fn = { ptr in
-                guard let ptr else { return }
-                Unmanaged<RangeStream>.fromOpaque(ptr).takeRetainedValue().cancel()
+                RangeStreamRegistry.removeHandle(ptr)?.cancel()
             }
             return 0
         } >= 0
@@ -394,6 +419,7 @@ final class RangeStream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
             return
         }
         requireValidator = true
+        openingDeadline = nil
         prefix = seed.bytes
         seedMatchMode = seed.url.absoluteString == policy.origin.absoluteString ? "exact" : "session-id"
         PlaybackLogger.shared.record(level: "info", category: "prefetch",

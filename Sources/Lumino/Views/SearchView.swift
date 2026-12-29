@@ -115,6 +115,7 @@ final class SearchSession: ObservableObject {
     @Published var isSearching: Bool = false
     @Published var isLoadingMore: Bool = false
     @Published var hasSearched: Bool = false
+    @Published var loadedScope: SearchScope? = nil
     @Published var errorText: String? = nil
     @Published var partialWarningText: String? = nil
     @Published var loadMoreErrorText: String? = nil
@@ -208,6 +209,7 @@ final class SearchSession: ObservableObject {
         singleLowerBound = false
         singleHasMore = false
         hasSearched = false
+        loadedScope = nil
         isSearching = false
         isLoadingMore = false
         errorText = nil
@@ -388,6 +390,7 @@ final class SearchSession: ObservableObject {
                 self.errorText = coreError
                 self.partialWarningText = partialWarn
                 self.lastSearchedTerm = term
+                self.loadedScope = .all
                 self.hasSearched = true
                 self.isSearching = false
             } else {
@@ -421,6 +424,7 @@ final class SearchSession: ObservableObject {
                     self.errorText = err.localizedDescription
                 }
                 self.lastSearchedTerm = term
+                self.loadedScope = activeScope
                 self.hasSearched = true
                 self.isSearching = false
             }
@@ -778,7 +782,7 @@ struct SearchView: View {
                     VStack(alignment: .leading, spacing: 26) {
                         if let error = session.errorText {
                             errorBanner(error)
-                        } else if session.isSearching && !session.hasSearched {
+                        } else if session.isSearching && (!session.hasSearched || session.loadedScope != session.scope) {
                             ProgressView("正在搜索...")
                                 .tint(palette.primary)
                                 .frame(maxWidth: .infinity)
@@ -1010,6 +1014,24 @@ struct SearchView: View {
 
     @ViewBuilder
     private func groupedResultsView(server: EmbyServer) -> some View {
+        if let warn = session.partialWarningText {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.circle.fill")
+                    .foregroundStyle(palette.warning)
+                Text(warn)
+                    .font(.system(size: 12))
+                    .foregroundStyle(palette.secondaryText)
+                Spacer()
+                Button("重试") {
+                    session.triggerSearch(server: store.activeServer, immediate: true)
+                }
+                .buttonStyle(LuminoGlassButtonStyle(compact: true))
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(palette.surfaceSecondary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+
         if !session.hasAnyGroupedResults {
             emptyResultsView
         } else {
@@ -1033,20 +1055,6 @@ struct SearchView: View {
                     }
                     .buttonStyle(.plain)
                 }
-            }
-
-            if let warn = session.partialWarningText {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.circle.fill")
-                        .foregroundStyle(palette.warning)
-                    Text(warn)
-                        .font(.system(size: 12))
-                        .foregroundStyle(palette.secondaryText)
-                    Spacer()
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(palette.surfaceSecondary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
 
             if !session.seriesItems.isEmpty {
@@ -1465,7 +1473,7 @@ private struct EpisodeSearchCard: View {
         .luminoSurfaceCard(radius: 14)
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(isHovered ? Color.white.opacity(palette.isDark ? 0.28 : 0.0) : Color.clear, lineWidth: 1)
+                .strokeBorder(isHovered ? (palette.isDark ? Color.white.opacity(0.28) : palette.borderStrong) : Color.clear, lineWidth: 1)
         )
         .contentShape(Rectangle())
         .onHover { isHovered = $0 }

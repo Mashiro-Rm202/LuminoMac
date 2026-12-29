@@ -15,6 +15,20 @@
     ```
   - **或通过系统设置**：尝试打开被拦截后，前往「系统设置 → 隐私与安全性」底部点击「仍要打开」。
 
+## 1.7.1 更新记录（构建 21）
+
+- **播放与渲染稳定性修复**：
+  - 修复 `RangeStreamRegistry` 在 `stream_cb` `cancel_fn` 与 `close_fn` 并发触发时的潜在悬空指针竞态，改用带锁强引用句柄表安全派发。
+  - 修复关闭播放器时 `MPVMetalHostNSView`（`NSView`）可能经 MoltenVK `MVKBlockObserver` 在后台线程析构的风险，确保视图与 Metal 层均在 `mpv_terminate_destroy` 完成后回到主线程释放。
+  - 修复命中预加载种子后 13 秒以上首次网络读取误报超时的边界；修复刚开播时首次字幕防遮挡上移丢失的问题；修复片尾重播定位期间结束控制栏残留重叠、系统媒体键未取消自动连播倒计时以及字幕语言评分的子串误判（如 `"Description"` / `"Dutch"` / `"Bengali"`）。
+- **网络、弹幕与安全加固**：
+  - 扩展私网/回环识别以覆盖 `inet_aton` 非规范 IPv4（如 `127.1`、`0177.0.0.1`、`0x7f.0.0.1`），并在 `yt-dlp` 解析结果与 Emby 绝对流/字幕地址上补齐公网→内网 SSRF 边界校验。
+  - 修复 B 站 WBI 签名对含 `:`、`/`、`;`、`+`、`,` 等字符片名（如 `Re:Zero`、`Fate/stay night`、`Steins;Gate`）的 RFC 3986 编码偏差；弹幕请求改为临时会话（不落盘 Cookie/缓存），限制分段 protobuf 与腾讯弹幕流式解码峰值内存，容错跳过弹弹play JSON 单条坏记录。
+  - `EmbyClient.requestJSON` 接入响应体体积上限，海报与同源外挂字幕 URL 移除冗余 `?api_key=`（改由请求头鉴权）；修复 `yt-dlp` 超时/取消时孙进程占用管道导致挂起及缓存多持有 30 秒问题；完善钥匙串旧条目按需清理与只读校验。
+- **页面体验与离线构建兼容**：
+  - 修复详情页选集重试竞态/切季失败残留旧季剧集、搜索页部分分区失败告警被吞与切换范围闪现空状态、片库页取消任务未复位加载态且缺重试按钮、设置页同步 IPC/文件系统探测与浅色悬停边框问题。
+  - 修复 `Package.swift` 默认路径、`bundle_app.sh --dev-linked` 软链、Apple 系统 Python 3.9 离线解包、`rustup` 路径保留、`--prepare` 输出流分离、`--offline` 严格离线模式，并同步 7 份 Rust 标准库许可至 `rustc 1.101.0` 对应版本。
+
 ## 1.7.0 更新记录（构建 20）
 
 - **全量官方源码自编译精简播放引擎**：完全替代原 MPVKit 预编译 XCFramework，由 `Scripts/build_libmpv_from_source.py` 依据 26 份 SHA-256 固定官方源码包 + `libdovi` 锁定离线 Rust 依赖归档在隔离环境中离线编译为单个 `arm64` macOS 14+ `libmpv.2.dylib`（`mpv 0.42.0`、`FFmpeg n9.1`、`libplacebo 7.387.0`、`MoltenVK 1.4.2`、`glslang 16.2.0`、`libdovi 3.3.2`、`dav1d 1.5.3`、`libass 0.17.5`、`GnuTLS 3.8.11`）。
@@ -62,13 +76,13 @@ unset LUMINO_MPV_DIR LUMINO_INCLUDE_DIR LUMINO_LINK_DIR
 CODESIGN_IDENTITY=- bash Scripts/bundle_app.sh --standalone "$PWD/.build/local/Lumino.app"
 ```
 
-如需从 Release 随附的 `Lumino-1.7.0-Corresponding-Source.tar.gz` **完全离线重建**：
+如需从 Release 随附的 `Lumino-<版本>-Corresponding-Source.tar.gz` **完全离线重建**：
 
 ```sh
 mkdir -p LuminoMac/.build/source-build/tarballs
 cp upstream-sources/* LuminoMac/.build/source-build/tarballs/
 cd LuminoMac
-python3 Scripts/build_libmpv_from_source.py
+python3 Scripts/build_libmpv_from_source.py --offline
 CODESIGN_IDENTITY=- bash Scripts/bundle_app.sh --standalone "$PWD/.build/local/Lumino.app"
 ```
 

@@ -262,7 +262,7 @@ struct PlayerView: View {
                 .allowsHitTesting(false)
             }
 
-            if playbackPhase == .ended && nextEpisodeCountdown == nil && mpv.errorMessage == nil {
+            if playbackPhase == .ended && mpv.isAtEOF && mpv.pendingPosition == nil && nextEpisodeCountdown == nil && mpv.errorMessage == nil {
                 finishedControls
             } else if showTailPrompt && playbackPhase == .running && activePanel == .none {
                 VStack {
@@ -358,9 +358,14 @@ struct PlayerView: View {
                 guard isPlayerAlive else { return }
                 switch action {
                 case .play:
+                    cancelNextEpisodeCountdown()
                     if mpv.isAtEOF { togglePlayback() } else { mpv.setPaused(false) }
-                case .pause: mpv.setPaused(true)
-                case .toggle: togglePlayback()
+                case .pause:
+                    cancelNextEpisodeCountdown()
+                    mpv.setPaused(true)
+                case .toggle:
+                    cancelNextEpisodeCountdown()
+                    togglePlayback()
                 case .previous: if hasPreviousEpisode { playEpisode(at: episodes.index - 1) }
                 case .next: if hasNextEpisode { playEpisode(at: episodes.index + 1) }
                 }
@@ -1625,7 +1630,11 @@ struct PlayerView: View {
                     switchingEpisode = false
                     clearPreview()
                     skipAutoNext = false
-                    togglePlayback()
+                    if isEffectivelyLive || mpv.fileUnloadedAtEOF {
+                        retryCurrentPlayback(fromStart: true)
+                    } else if mpv.isAtEOF {
+                        mpv.seek(to: 0, replay: true)
+                    }
                 }
                 if canBrowseEpisodes { Button("选集") { togglePanel(.episodes) } }
                 if hasNextEpisode {

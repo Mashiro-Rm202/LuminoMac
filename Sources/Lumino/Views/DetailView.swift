@@ -131,6 +131,8 @@ struct DetailView: View {
     @State private var playedVersion = 0
     @State private var isLoadingEpisodes = false
     @State private var episodeError: String?
+    @State private var episodeReloadRevision = 0
+    @State private var episodeLoadVersion = 0
 
     // Fast episode navigation state (ordering, range chunking, instant search/jump)
     @State private var isEpisodesReversed = false
@@ -301,9 +303,11 @@ struct DetailView: View {
         .task(id: detailRevision) {
             await loadFullDetails()
         }
-        .task(id: selectedSeasonId) {
+        .task(id: "\(selectedSeasonId ?? "")-\(episodeReloadRevision)") {
             if detailedItem.type == "Series", let seasonId = selectedSeasonId {
                 await loadEpisodes(seasonId: seasonId)
+            } else {
+                isLoadingEpisodes = false
             }
         }
     }
@@ -775,9 +779,9 @@ struct DetailView: View {
                         .font(.system(size: 13))
                         .foregroundStyle(palette.secondaryText)
                     Spacer()
-                    if let sid = selectedSeasonId {
+                    if selectedSeasonId != nil {
                         Button("重试") {
-                            Task { await loadEpisodes(seasonId: sid) }
+                            episodeReloadRevision &+= 1
                         }
                         .buttonStyle(LuminoGlassButtonStyle(compact: true))
                     }
@@ -931,20 +935,28 @@ struct DetailView: View {
     }
 
     private func loadEpisodes(seasonId: String) async {
+        episodeLoadVersion &+= 1
+        let version = episodeLoadVersion
+        episodes = []
         isLoadingEpisodes = true
         episodeError = nil
+        defer {
+            if version == episodeLoadVersion {
+                isLoadingEpisodes = false
+            }
+        }
         do {
             let fetched = try await EmbyClient.shared.fetchEpisodes(server: server, seriesId: detailedItem.id, seasonId: seasonId)
-            guard !Task.isCancelled, selectedSeasonId == seasonId else { return }
+            guard !Task.isCancelled, version == episodeLoadVersion, selectedSeasonId == seasonId else { return }
             episodes = fetched
             alignInitialEpisodeChunk(for: fetched)
-            isLoadingEpisodes = false
         } catch is CancellationError {
             return
+        } catch let err as URLError where err.code == .cancelled {
+            return
         } catch {
-            guard !Task.isCancelled, selectedSeasonId == seasonId else { return }
+            guard !Task.isCancelled, version == episodeLoadVersion, selectedSeasonId == seasonId else { return }
             episodeError = error.localizedDescription
-            isLoadingEpisodes = false
         }
     }
 

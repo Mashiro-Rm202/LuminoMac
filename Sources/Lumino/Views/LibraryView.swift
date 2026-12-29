@@ -41,6 +41,7 @@ struct LibraryView: View {
     @State private var isLoadingMore: Bool = false
     @State private var errorText: String?
     @State private var queryVersion: Int = 0
+    @State private var reloadRevision: Int = 0
     @State private var loadMoreTask: Task<Void, Never>?
 
     private let gridColumns = [GridItem(.adaptive(minimum: 156, maximum: 184), spacing: 18)]
@@ -68,11 +69,20 @@ struct LibraryView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 20) {
                         if let errorText {
-                            Text(errorText)
-                                .font(.system(size: 13))
-                                .foregroundStyle(palette.danger)
-                                .padding()
-                                .luminoSurfaceCard()
+                            HStack(spacing: 12) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(palette.danger)
+                                Text(errorText)
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(palette.danger)
+                                Spacer()
+                                Button("重试") {
+                                    reloadRevision &+= 1
+                                }
+                                .buttonStyle(LuminoGlassButtonStyle(compact: true))
+                            }
+                            .padding()
+                            .luminoSurfaceCard()
                         } else if isLoading && items.isEmpty {
                             ProgressView("正在加载片库...")
                                 .tint(palette.primary)
@@ -124,7 +134,7 @@ struct LibraryView: View {
                 }
             }
         }
-        .task(id: "\(store.activeServer?.id.uuidString ?? "")-\(store.activeServer?.activeURL ?? "")-\(selectedLibraryId ?? "all")-\(selectedTypeFilter)-\(sortOption.rawValue)") {
+        .task(id: "\(store.activeServer?.id.uuidString ?? "")-\(store.activeServer?.activeURL ?? "")-\(selectedLibraryId ?? "all")-\(selectedTypeFilter)-\(sortOption.rawValue)-\(reloadRevision)") {
             await reloadItems()
         }
         .onChange(of: store.activeServerId) { _, _ in
@@ -231,6 +241,11 @@ struct LibraryView: View {
         nextOffset = 0
         isLoading = true
         errorText = nil
+        defer {
+            if version == queryVersion {
+                isLoading = false
+            }
+        }
         do {
             let res = try await EmbyClient.shared.fetchLibraryItems(
                 server: server,
@@ -247,15 +262,13 @@ struct LibraryView: View {
             items = res.items
             totalCount = max(res.totalCount, res.items.count)
             hasMore = res.hasMore
-            isLoading = false
         } catch is CancellationError {
-            if version == queryVersion {
-                isLoading = false
-            }
+            return
+        } catch let err as URLError where err.code == .cancelled {
+            return
         } catch {
             guard !Task.isCancelled, version == queryVersion else { return }
             errorText = error.localizedDescription
-            isLoading = false
         }
     }
 
@@ -270,6 +283,11 @@ struct LibraryView: View {
         isLoadingMore = true
         loadMoreTask?.cancel()
         loadMoreTask = Task {
+            defer {
+                if version == queryVersion {
+                    isLoadingMore = false
+                }
+            }
             do {
                 let res = try await EmbyClient.shared.fetchLibraryItems(
                     server: server,
@@ -288,16 +306,14 @@ struct LibraryView: View {
                 items.append(contentsOf: fresh)
                 totalCount = max(res.totalCount, items.count)
                 hasMore = res.hasMore && !fresh.isEmpty
-                isLoadingMore = false
             } catch is CancellationError {
-                if version == queryVersion {
-                    isLoadingMore = false
-                }
+                return
+            } catch let err as URLError where err.code == .cancelled {
+                return
             } catch {
                 guard !Task.isCancelled, version == queryVersion else { return }
                 // Preserve already-loaded items on pagination failure (P1-10)
                 store.showToast("加载更多失败：\(error.localizedDescription)")
-                isLoadingMore = false
             }
         }
     }

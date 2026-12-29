@@ -36,6 +36,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 APP_OUTPUT_RAW="${1:-$PROJECT_DIR/../Lumino.app}"
+APP_OUTPUT_RAW="${APP_OUTPUT_RAW%/}"
 APP_BASENAME="$(basename "$APP_OUTPUT_RAW")"
 APP_PARENT_RAW="$(dirname "$APP_OUTPUT_RAW")"
 
@@ -52,6 +53,10 @@ fi
 mkdir -p "$APP_PARENT_RAW"
 APP_PARENT="$(cd "$APP_PARENT_RAW" && pwd -P)"
 APP_OUTPUT="${APP_PARENT}/${APP_BASENAME}"
+if [[ -L "$APP_OUTPUT" ]]; then
+    echo "ERROR: Refusing to replace symlink target: $APP_OUTPUT" >&2
+    exit 1
+fi
 
 if [[ "$APP_OUTPUT" == "/" || "$APP_OUTPUT" == "$HOME" || "$APP_OUTPUT" == "$PROJECT_DIR" || "$PROJECT_DIR" == "$APP_OUTPUT"/* ]]; then
     echo "ERROR: Refusing unsafe output path: $APP_OUTPUT" >&2
@@ -72,8 +77,13 @@ if [[ -e "$APP_OUTPUT" ]]; then
     fi
 fi
 
-if [[ -d "/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk" ]]; then
-    export SDKROOT="/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk"
+if [[ -z "${SDKROOT:-}" || ! -d "${SDKROOT:-}" ]]; then
+    if [[ -d "/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk" ]]; then
+        SDKROOT="/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk"
+    else
+        SDKROOT="$(xcrun --show-sdk-path)"
+    fi
+    export SDKROOT
 fi
 CACHE_DIR="$PROJECT_DIR/.build/bundle-cache"
 export TMPDIR="$CACHE_DIR/tmp"
@@ -96,6 +106,7 @@ export LUMINO_INCLUDE_DIR="$LUMINO_MPV_DIR/include"
 export LUMINO_LINK_DIR="$PROJECT_DIR/.build/mpv-link"
 mkdir -p "$LUMINO_LINK_DIR"
 ln -sfn "$LUMINO_MPV_DIR/libmpv.2.dylib" "$LUMINO_LINK_DIR/libmpv.dylib"
+ln -sfn "$LUMINO_MPV_DIR/libmpv.2.dylib" "$LUMINO_LINK_DIR/libmpv.2.dylib"
 swift build -c release --cache-path "$CACHE_DIR/swiftpm" --disable-sandbox
 
 BIN_PATH="$PROJECT_DIR/.build/release/Lumino"

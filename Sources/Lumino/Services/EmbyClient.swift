@@ -286,7 +286,10 @@ final class EmbyClient {
         }
 
         let route = EmbyTransport.shared.session(for: url, system: standardSession, direct: directSession)
-        let (data, resp) = try await route.data(for: req, delegate: OriginPolicy(url, allowSelfSigned: allowInsecureTLS))
+        let (data, resp) = try await LimitedTransfer(
+            OriginPolicy(url, allowSelfSigned: allowInsecureTLS),
+            limit: 32 * 1024 * 1024
+        ).fetch(req, in: route)
         guard let http = resp as? HTTPURLResponse else {
             throw EmbyClientError.httpError(0, "无效的 HTTP 响应")
         }
@@ -913,6 +916,9 @@ final class EmbyClient {
         if let directPath = selectedSource.directStreamUrl, !directPath.isEmpty {
             if directPath.lowercased().hasPrefix("http://") || directPath.lowercased().hasPrefix("https://"),
                let direct = URL(string: directPath) {
+                guard SystemProxyDetector.isAllowedRemoteTarget(direct, from: serverOriginURL) else {
+                    throw EmbyClientError.invalidURL
+                }
                 streamURL = direct
             } else {
                 streamURL = try buildURL(
@@ -929,6 +935,9 @@ final class EmbyClient {
             method = .transcode
             if transcodePath.lowercased().hasPrefix("http://") || transcodePath.lowercased().hasPrefix("https://"),
                let direct = URL(string: transcodePath) {
+                guard SystemProxyDetector.isAllowedRemoteTarget(direct, from: serverOriginURL) else {
+                    throw EmbyClientError.invalidURL
+                }
                 streamURL = direct
             } else {
                 streamURL = try buildURL(
@@ -978,12 +987,17 @@ final class EmbyClient {
             let subURL: URL?
             if let delivery = stream.deliveryUrl, !delivery.isEmpty {
                 if delivery.lowercased().hasPrefix("http://") || delivery.lowercased().hasPrefix("https://") {
-                    subURL = URL(string: delivery)
+                    if let parsed = URL(string: delivery),
+                       SystemProxyDetector.isAllowedRemoteTarget(parsed, from: serverOriginURL) {
+                        subURL = parsed
+                    } else {
+                        subURL = nil
+                    }
                 } else {
                     subURL = try? buildURL(
                         base: server.activeURL,
                         path: delivery,
-                        query: delivery.lowercased().contains("api_key=") ? [] : [URLQueryItem(name: "api_key", value: server.accessToken)]
+                        query: []
                     )
                 }
             } else {
@@ -991,7 +1005,7 @@ final class EmbyClient {
                 subURL = try? buildURL(
                     base: server.activeURL,
                     path: "/Videos/\(Self.pathSegment(item.id))/\(Self.pathSegment(selectedSource.id))/Subtitles/\(stream.index)/Stream.\(Self.pathSegment(ext))",
-                    query: [URLQueryItem(name: "api_key", value: server.accessToken)]
+                    query: []
                 )
             }
             if let subURL {
@@ -1078,10 +1092,9 @@ final class EmbyClient {
         )
     }
 
-    // MARK: - Image URLs
+    // MARK: - Image URLs (authenticated via imageAuthHeaders; omit ?api_key= to keep tokens out of URLs, logs & cache keys)
 
     func imageURL(server: EmbyServer, itemId: String, kind: EmbyImageKind, maxWidth: Int = 520) -> URL? {
-        let keyItem = URLQueryItem(name: "api_key", value: server.accessToken)
         let path: String
         switch kind {
         case .primary, .thumb:
@@ -1094,14 +1107,12 @@ final class EmbyClient {
             path: path,
             query: [
                 URLQueryItem(name: "maxWidth", value: "\(maxWidth)"),
-                URLQueryItem(name: "quality", value: "90"),
-                keyItem
+                URLQueryItem(name: "quality", value: "90")
             ]
         )
     }
 
     func imageURL(server: EmbyServer, item: EmbyMediaItem, kind: EmbyImageKind, maxWidth: Int = 520) -> URL? {
-        let keyItem = URLQueryItem(name: "api_key", value: server.accessToken)
         switch kind {
         case .primary:
             if let tag = item.primaryImageTag {
@@ -1111,8 +1122,7 @@ final class EmbyClient {
                     query: [
                         URLQueryItem(name: "maxWidth", value: "\(maxWidth)"),
                         URLQueryItem(name: "tag", value: tag),
-                        URLQueryItem(name: "quality", value: "90"),
-                        keyItem
+                        URLQueryItem(name: "quality", value: "90")
                     ]
                 )
             }
@@ -1122,8 +1132,7 @@ final class EmbyClient {
                     path: "/Items/\(Self.pathSegment(seriesId))/Images/Primary",
                     query: [
                         URLQueryItem(name: "maxWidth", value: "\(maxWidth)"),
-                        URLQueryItem(name: "quality", value: "90"),
-                        keyItem
+                        URLQueryItem(name: "quality", value: "90")
                     ]
                 )
             }
@@ -1137,8 +1146,7 @@ final class EmbyClient {
                     query: [
                         URLQueryItem(name: "maxWidth", value: "\(maxWidth)"),
                         URLQueryItem(name: "tag", value: tag),
-                        URLQueryItem(name: "quality", value: "90"),
-                        keyItem
+                        URLQueryItem(name: "quality", value: "90")
                     ]
                 )
             }
@@ -1149,8 +1157,7 @@ final class EmbyClient {
                     query: [
                         URLQueryItem(name: "maxWidth", value: "\(maxWidth)"),
                         URLQueryItem(name: "tag", value: tag),
-                        URLQueryItem(name: "quality", value: "90"),
-                        keyItem
+                        URLQueryItem(name: "quality", value: "90")
                     ]
                 )
             }
@@ -1160,8 +1167,7 @@ final class EmbyClient {
                     path: "/Items/\(Self.pathSegment(seriesId))/Images/Backdrop/0",
                     query: [
                         URLQueryItem(name: "maxWidth", value: "\(maxWidth)"),
-                        URLQueryItem(name: "quality", value: "90"),
-                        keyItem
+                        URLQueryItem(name: "quality", value: "90")
                     ]
                 )
             }
@@ -1175,8 +1181,7 @@ final class EmbyClient {
                     query: [
                         URLQueryItem(name: "maxWidth", value: "\(maxWidth)"),
                         URLQueryItem(name: "tag", value: tag),
-                        URLQueryItem(name: "quality", value: "88"),
-                        keyItem
+                        URLQueryItem(name: "quality", value: "88")
                     ]
                 )
             }

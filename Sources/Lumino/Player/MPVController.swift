@@ -159,8 +159,10 @@ private final class MPVQueueResources {
     var cachePaused = false
     var mpv: OpaquePointer?
     var retainedWakeupBoxPtr: UnsafeMutableRawPointer?
-    /// Keeps the CAMetalLayer alive until AFTER `mpv_terminate_destroy` destroys the Vulkan/MoltenVK swapchain.
+    /// Keeps the CAMetalLayer and its NSView host (retained by MoltenVK's MVKBlockObserver via layer.delegate)
+    /// alive until AFTER `mpv_terminate_destroy` completes, then releases both on the main thread.
     var retainedMetalLayer: LuminoMetalLayer?
+    var retainedVideoHost: MPVMetalHostNSView?
     var enableHDRNativeOutput: Bool = true
     var currentDisplayEDR: Double = 1.0
     var maxPotentialDisplayEDR: Double = 1.0
@@ -271,10 +273,14 @@ private final class MPVQueueResources {
         if let wakeupPtr {
             Unmanaged<SafeCallbackBox>.fromOpaque(wakeupPtr).release()
         }
-        if let layerToRelease = retainedMetalLayer {
-            retainedMetalLayer = nil
+        let layerToRelease = retainedMetalLayer
+        retainedMetalLayer = nil
+        let hostToRelease = retainedVideoHost
+        retainedVideoHost = nil
+        if layerToRelease != nil || hostToRelease != nil {
             DispatchQueue.main.async {
                 _ = layerToRelease
+                _ = hostToRelease
             }
         }
     }
@@ -368,6 +374,7 @@ final class MPVController: ObservableObject {
 
     func attachMetalLayer(
         _ layer: LuminoMetalLayer,
+        hostView: MPVMetalHostNSView? = nil,
         enableHDRNativeOutput: Bool,
         currentDisplayEDR: Double = 1.0,
         maxPotentialDisplayEDR: Double = 1.0
@@ -380,16 +387,26 @@ final class MPVController: ObservableObject {
             attachedMetalLayer = layer
             return true
         }
-        guard shouldAttach else { return }
+        guard shouldAttach else {
+            if let hostView {
+                DispatchQueue.main.async { _ = hostView }
+            }
+            return
+        }
 
         let safeCurEDR = max(1.0, currentDisplayEDR)
         let safePotEDR = max(safeCurEDR, maxPotentialDisplayEDR)
         mpvQueue.async { [weak self] in
-            guard let self, !self.checkShuttingDown() else { return }
+            guard let self, !self.checkShuttingDown() else {
+                if let hostView {
+                    DispatchQueue.main.async { _ = hostView }
+                }
+                return
+            }
             self.resources.enableHDRNativeOutput = enableHDRNativeOutput
             self.resources.currentDisplayEDR = safeCurEDR
             self.resources.maxPotentialDisplayEDR = safePotEDR
-            self.initializeMPV(metalLayer: layer, enableHDRNativeOutput: enableHDRNativeOutput)
+            self.initializeMPV(metalLayer: layer, hostView: hostView, enableHDRNativeOutput: enableHDRNativeOutput)
         }
     }
 
@@ -456,10 +473,14 @@ final class MPVController: ObservableObject {
         }
     }
 
-    private func initializeMPV(metalLayer: LuminoMetalLayer?, enableHDRNativeOutput: Bool) {
-        guard !checkShuttingDown(), resources.mpv == nil else { return }
+    private func initializeMPV(metalLayer: LuminoMetalLayer?, hostView: MPVMetalHostNSView? = nil, enableHDRNativeOutput: Bool) {
+        guard !checkShuttingDown(), resources.mpv == nil else {
+            if let hostView { DispatchQueue.main.async { _ = hostView } }
+            return
+        }
 
         guard let handle = mpv_create() else {
+            if let hostView { DispatchQueue.main.async { _ = hostView } }
             initializationFailed("无法初始化 libmpv 播放引擎")
             return
         }
@@ -467,6 +488,7 @@ final class MPVController: ObservableObject {
 
         if let metalLayer {
             resources.retainedMetalLayer = metalLayer
+            resources.retainedVideoHost = hostView
             var widPtr = Int64(Int(bitPattern: Unmanaged.passUnretained(metalLayer).toOpaque()))
             mpv_set_option(handle, "wid", MPV_FORMAT_INT64, &widPtr)
             setOption(handle, "vo", "gpu-next")
@@ -493,7 +515,6 @@ final class MPVController: ObservableObject {
         setOption(handle, "hwdec", "auto-safe")
         setOption(handle, "gpu-hwdec-interop", "auto")
         setOption(handle, "keep-open", "yes")
-        setOption(handle, "ytdl", "no")
         setOption(handle, "osd-level", "0")
         setOption(handle, "sub-auto", "fuzzy")
         setOption(handle, "sub-font", "PingFang SC")
@@ -502,7 +523,8 @@ final class MPVController: ObservableObject {
         setOption(handle, "sub-shadow-offset", "1.2")
         // "scale" preserves ASS styling & positioned signs while allowing sub-pos HUD avoidance
         setOption(handle, "sub-ass-override", "scale")
-        setOption(handle, "sub-pos", "100")
+        resources.currentSubPos = resources.targetSubPos
+        setOption(handle, "sub-pos", String(format: "%.1f", resources.targetSubPos))
         setOption(handle, "cache", "yes")
         setOption(handle, "cache-secs", "45")
         setOption(handle, "demuxer-max-bytes", "150MiB")
@@ -521,9 +543,15 @@ final class MPVController: ObservableObject {
         if status < 0 {
             resources.mpv = nil
             mpv_terminate_destroy(handle)
-            if let layerToRelease = resources.retainedMetalLayer {
-                resources.retainedMetalLayer = nil
-                DispatchQueue.main.async { _ = layerToRelease }
+            let layerToRelease = resources.retainedMetalLayer
+            resources.retainedMetalLayer = nil
+            let hostToRelease = resources.retainedVideoHost
+            resources.retainedVideoHost = nil
+            if layerToRelease != nil || hostToRelease != nil {
+                DispatchQueue.main.async {
+                    _ = layerToRelease
+                    _ = hostToRelease
+                }
             }
             let msg = String(cString: mpv_error_string(status))
             PlaybackLogger.shared.record(level: "ERROR", category: "mpv", message: "mpv_initialize failed: \(msg)")
@@ -2362,27 +2390,28 @@ final class MPVController: ObservableObject {
 
         let lang = (t.lang ?? "").lowercased()
         let title = (t.title ?? "").lowercased()
+        let tokens = Set(title.split { !$0.isLetter && !$0.isNumber }.map(String.init))
         var s = 0
 
         switch preference {
         case .simplifiedChinese:
-            if lang == "chs" || lang == "sc" || lang == "zh-cn" || lang == "zh-hans" || title.contains("简") || title.contains("chs") || title.contains("sc") || title.contains("双语") {
+            if lang == "chs" || lang == "sc" || lang == "zh-cn" || lang == "zh-hans" || title.contains("简") || tokens.contains("chs") || tokens.contains("sc") || title.contains("双语") {
                 s += 100
-            } else if lang == "zh" || lang == "chi" || lang == "zho" || title.contains("中") || title.contains("chinese") {
+            } else if lang == "zh" || lang == "chi" || lang == "zho" || title.contains("中") || tokens.contains("chinese") {
                 s += 75
-            } else if lang == "cht" || lang == "tc" || lang == "zh-tw" || lang == "zh-hk" || lang == "zh-hant" || title.contains("繁") || title.contains("cht") || title.contains("tc") {
+            } else if lang == "cht" || lang == "tc" || lang == "zh-tw" || lang == "zh-hk" || lang == "zh-hant" || title.contains("繁") || tokens.contains("cht") || tokens.contains("tc") {
                 s += 55
             }
         case .traditionalChinese:
-            if lang == "cht" || lang == "tc" || lang == "zh-tw" || lang == "zh-hk" || lang == "zh-hant" || title.contains("繁") || title.contains("cht") || title.contains("tc") {
+            if lang == "cht" || lang == "tc" || lang == "zh-tw" || lang == "zh-hk" || lang == "zh-hant" || title.contains("繁") || tokens.contains("cht") || tokens.contains("tc") {
                 s += 100
-            } else if lang == "zh" || lang == "chi" || lang == "zho" || title.contains("中") || title.contains("chinese") {
+            } else if lang == "zh" || lang == "chi" || lang == "zho" || title.contains("中") || tokens.contains("chinese") {
                 s += 75
-            } else if lang == "chs" || lang == "sc" || lang == "zh-cn" || lang == "zh-hans" || title.contains("简") || title.contains("chs") {
+            } else if lang == "chs" || lang == "sc" || lang == "zh-cn" || lang == "zh-hans" || title.contains("简") || tokens.contains("chs") || tokens.contains("sc") {
                 s += 55
             }
         case .english:
-            if lang == "en" || lang == "eng" || lang == "en-us" || lang == "en-gb" || title.contains("eng") || title.contains("英") {
+            if lang == "en" || lang == "eng" || lang == "en-us" || lang == "en-gb" || tokens.contains("eng") || tokens.contains("english") || title.contains("英") {
                 s += 100
             }
         case .firstAvailable:

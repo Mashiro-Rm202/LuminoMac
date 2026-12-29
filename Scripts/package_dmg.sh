@@ -34,7 +34,7 @@ DIST_DIR="${1:-$PROJECT_DIR/..}"
 CODESIGN_ID="${CODESIGN_IDENTITY:--}"
 NOTARY_PROF="${NOTARY_PROFILE:-}"
 
-export TMPDIR="/tmp/lumino-tmp"
+export TMPDIR="${TMPDIR:-$PROJECT_DIR/.build/dmg-tmp}"
 mkdir -p "$TMPDIR"
 mkdir -p "$DIST_DIR"
 STAGE_DIR="$(mktemp -d "$TMPDIR/lumino-dmg-stage.XXXXXX")"

@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -101,20 +102,95 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def log(msg: str):
+    print(msg, file=sys.stderr, flush=True)
+
+
 def run(cmd, cwd=None, env=None, capture=False):
     cmd_str = " ".join(str(c) for c in cmd)
-    print(f"  $ {cmd_str}", file=sys.stderr, flush=True)
+    log(f"  $ {cmd_str}")
     if capture:
         return subprocess.check_output(cmd, cwd=cwd, env=env, text=True)
-    subprocess.run(cmd, cwd=cwd, env=env, check=True)
+    subprocess.run(cmd, cwd=cwd, env=env, stdout=sys.stderr, check=True)
     return None
 
 
 def get_sdk_path() -> str:
+    env_sdk = os.environ.get("SDKROOT", "").strip()
+    if env_sdk and os.path.isdir(env_sdk):
+        return env_sdk
     preferred = "/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk"
     if os.path.isdir(preferred):
         return preferred
     return subprocess.check_output(["xcrun", "--show-sdk-path"], text=True).strip()
+
+
+def resolve_build_tools() -> dict:
+    """Verify required build tools exist upfront and collect their directories for PATH."""
+    extra_search = []
+    cargo_home = os.environ.get("CARGO_HOME")
+    if cargo_home:
+        extra_search.append(str(Path(cargo_home) / "bin"))
+    extra_search.extend([
+        str(Path.home() / ".cargo" / "bin"),
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        os.environ.get("PATH", ""),
+    ])
+    search_path = ":".join(p for p in extra_search if p)
+
+    resolved = {}
+    missing = []
+    for key, candidates in [
+        ("meson", ("meson",)),
+        ("ninja", ("ninja",)),
+        ("cmake", ("cmake",)),
+        ("pkgconf", ("pkgconf", "pkg-config")),
+        ("cargo", ("cargo",)),
+        ("rustc", ("rustc",)),
+        ("cargo-cinstall", ("cargo-cinstall",)),
+    ]:
+        found = next((shutil.which(c, path=search_path) for c in candidates if shutil.which(c, path=search_path)), None)
+        if not found:
+            missing.append("/".join(candidates))
+        else:
+            resolved[key] = found
+    if missing:
+        sys.exit(
+            f"Missing required build tool(s): {', '.join(missing)}.\n"
+            "Install on Apple Silicon macOS via:\n"
+            "  brew install meson ninja pkgconf nasm autoconf automake cmake rust cargo-c"
+        )
+    # libdovi 3.3.2 Cargo.lock v4 requires rustc >= 1.85
+    rustc_out = subprocess.check_output([resolved["rustc"], "--version"], text=True).strip()
+    m = re.search(r"rustc\s+(\d+)\.(\d+)", rustc_out)
+    if m and (int(m.group(1)), int(m.group(2))) < (1, 85):
+        sys.exit(f"rustc >= 1.85 is required for libdovi 3.3.2 (found: {rustc_out})")
+    return resolved
+
+
+def safe_extract_tar(tf: tarfile.TarFile, dest: Path):
+    """Safely extract tar archive on both Python 3.12+ (filter='tar') and Apple CLT Python 3.9."""
+    if hasattr(tarfile, "tar_filter"):
+        tf.extractall(dest, filter="tar")
+        return
+    dest_real = dest.resolve()
+    for member in tf.getmembers():
+        if member.isdev():
+            sys.exit(f"Refusing device node in tarball: {member.name}")
+        target = (dest_real / member.name).resolve()
+        try:
+            target.relative_to(dest_real)
+        except ValueError:
+            sys.exit(f"Refusing path traversal in tarball: {member.name}")
+        if member.issym() or member.islnk():
+            link_base = target.parent if member.issym() else dest_real
+            link_target = (link_base / member.linkname).resolve()
+            try:
+                link_target.relative_to(dest_real)
+            except ValueError:
+                sys.exit(f"Refusing escaping link in tarball: {member.name} -> {member.linkname}")
+    tf.extractall(dest)
 
 
 def load_manifest():
@@ -123,13 +199,15 @@ def load_manifest():
     return data, by_name
 
 
-def ensure_tarball(comp: dict, tarballs_dir: Path) -> Path:
+def ensure_tarball(comp: dict, tarballs_dir: Path, offline: bool = False) -> Path:
     dest = tarballs_dir / comp["filename"]
     if dest.is_file():
         actual = sha256_file(dest)
         if actual == comp["sha256"]:
             return dest
         sys.exit(f"SHA-256 mismatch for cached {dest}: expected {comp['sha256']}, got {actual}")
+    if offline:
+        sys.exit(f"Missing required tarball in --offline mode: {dest}")
 
     tarballs_dir.mkdir(parents=True, exist_ok=True)
     tmp = tarballs_dir / (comp["filename"] + ".tmp")
@@ -154,17 +232,26 @@ def extract_tarball(tarball: Path, dest_dir: Path) -> Path:
         shutil.rmtree(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
     with tarfile.open(tarball, "r:*") as tf:
-        tf.extractall(dest_dir, filter="tar")
+        safe_extract_tar(tf, dest_dir)
     entries = [p for p in dest_dir.iterdir() if not p.name.startswith(".")]
     if len(entries) == 1 and entries[0].is_dir():
         return entries[0]
     return dest_dir
 
 
-def base_env(prefix: Path, sdk_path: str) -> dict:
-    brew_bin = "/opt/homebrew/bin"
-    path_parts = [str(prefix / "bin"), brew_bin, "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
-    pkgconf = shutil.which("pkgconf") or shutil.which("pkg-config") or "/opt/homebrew/bin/pkgconf"
+def base_env(prefix: Path, sdk_path: str, tools: dict) -> dict:
+    path_parts = [str(prefix / "bin")]
+    for tool_path in tools.values():
+        d = str(Path(tool_path).parent)
+        if d not in path_parts:
+            path_parts.append(d)
+    cargo_bin = str(Path.home() / ".cargo" / "bin")
+    if os.path.isdir(cargo_bin) and cargo_bin not in path_parts:
+        path_parts.append(cargo_bin)
+    for d in ("/opt/homebrew/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"):
+        if d not in path_parts:
+            path_parts.append(d)
+    pkgconf = tools["pkgconf"]
     common_flags = f"-arch arm64 -mmacosx-version-min={MIN_MACOS} -isysroot {sdk_path} -O2 -fPIC"
     env = os.environ.copy()
     env.update({
@@ -205,8 +292,8 @@ def meson_env_flags(prefix: Path, sdk_path: str):
     ]
 
 
-def cmake_common_args(prefix: Path, sdk_path: str):
-    ninja = shutil.which("ninja") or "/opt/homebrew/bin/ninja"
+def cmake_common_args(prefix: Path, sdk_path: str, tools: dict):
+    ninja = tools["ninja"]
     return [
         "-G", "Ninja",
         f"-DCMAKE_MAKE_PROGRAM={ninja}",
@@ -254,7 +341,7 @@ def expected_output_stamp() -> str:
     ).hexdigest()
 
 
-def build_all(work_root: Path, jobs: int, force: bool = False):
+def build_all(work_root: Path, jobs: int, force: bool = False, offline: bool = False):
     manifest, comps = load_manifest()
     sdk_path = get_sdk_path()
     tarballs_dir = work_root / "tarballs"
@@ -275,6 +362,8 @@ def build_all(work_root: Path, jobs: int, force: bool = False):
         and stamp_file.read_text(encoding="utf-8").strip() == want_stamp
     ):
         return out_dir
+
+    tools = resolve_build_tools()
 
     for d in (tarballs_dir, src_root, prefix / "lib" / "pkgconfig", prefix / "include", stamps, artifacts, out_dir):
         d.mkdir(parents=True, exist_ok=True)
@@ -300,9 +389,9 @@ def build_all(work_root: Path, jobs: int, force: bool = False):
     # Ensure all 26 tarballs are present and SHA-256 verified before compiling
     tb = {}
     for comp in manifest["components"]:
-        tb[comp["name"]] = ensure_tarball(comp, tarballs_dir)
+        tb[comp["name"]] = ensure_tarball(comp, tarballs_dir, offline=offline)
 
-    env = base_env(prefix, sdk_path)
+    env = base_env(prefix, sdk_path, tools)
     recipe_key = manifest["recipe_version"]
 
     def key_for(*names):
@@ -312,7 +401,7 @@ def build_all(work_root: Path, jobs: int, force: bool = False):
 
     # 1. GMP 6.3.0
     if not step_done(stamps, "gmp", key_for("gmp")):
-        print("\n==> [1/17] Building gmp 6.3.0...", flush=True)
+        log("\n==> [1/17] Building gmp 6.3.0...")
         src = extract_tarball(tb["gmp"], src_root / "gmp")
         e = env.copy()
         e["CFLAGS"] = env["CFLAGS"] + " -std=gnu17"
@@ -327,7 +416,7 @@ def build_all(work_root: Path, jobs: int, force: bool = False):
 
     # 2. Nettle 3.10 (+ Hogweed)
     if not step_done(stamps, "nettle", key_for("gmp", "nettle")):
-        print("\n==> [2/17] Building nettle 3.10 (libnettle + libhogweed)...", flush=True)
+        log("\n==> [2/17] Building nettle 3.10 (libnettle + libhogweed)...")
         src = extract_tarball(tb["nettle"], src_root / "nettle")
         run([
             "./configure", f"--prefix={prefix}", "--host=aarch64-apple-darwin",
@@ -341,7 +430,7 @@ def build_all(work_root: Path, jobs: int, force: bool = False):
 
     # 3. GnuTLS 3.8.11
     if not step_done(stamps, "gnutls", key_for("gmp", "nettle", "gnutls")):
-        print("\n==> [3/17] Building gnutls 3.8.11...", flush=True)
+        log("\n==> [3/17] Building gnutls 3.8.11...")
         src = extract_tarball(tb["gnutls"], src_root / "gnutls")
         run([
             "./configure", f"--prefix={prefix}", "--host=aarch64-apple-darwin",
@@ -361,7 +450,7 @@ def build_all(work_root: Path, jobs: int, force: bool = False):
 
     # 4. libunibreak 6.1
     if not step_done(stamps, "libunibreak", key_for("libunibreak")):
-        print("\n==> [4/17] Building libunibreak 6.1...", flush=True)
+        log("\n==> [4/17] Building libunibreak 6.1...")
         src = extract_tarball(tb["libunibreak"], src_root / "libunibreak")
         run([
             "./configure", f"--prefix={prefix}", "--enable-static", "--disable-shared", "--with-pic",
@@ -372,7 +461,7 @@ def build_all(work_root: Path, jobs: int, force: bool = False):
 
     # 5. FreeType 2.14.3
     if not step_done(stamps, "freetype", key_for("freetype")):
-        print("\n==> [5/17] Building freetype 2.14.3...", flush=True)
+        log("\n==> [5/17] Building freetype 2.14.3...")
         src = extract_tarball(tb["freetype"], src_root / "freetype")
         run([
             "./configure", f"--prefix={prefix}", "--enable-static", "--disable-shared", "--with-pic",
@@ -384,7 +473,7 @@ def build_all(work_root: Path, jobs: int, force: bool = False):
 
     # 6. FriBidi 1.0.16
     if not step_done(stamps, "fribidi", key_for("fribidi")):
-        print("\n==> [6/17] Building fribidi 1.0.16...", flush=True)
+        log("\n==> [6/17] Building fribidi 1.0.16...")
         src = extract_tarball(tb["fribidi"], src_root / "fribidi")
         bld = src / "build"
         run(["meson", "setup", str(bld), *meson_env_flags(prefix, sdk_path),
@@ -394,7 +483,7 @@ def build_all(work_root: Path, jobs: int, force: bool = False):
 
     # 7. HarfBuzz 14.2.0
     if not step_done(stamps, "harfbuzz", key_for("harfbuzz")):
-        print("\n==> [7/17] Building harfbuzz 14.2.0...", flush=True)
+        log("\n==> [7/17] Building harfbuzz 14.2.0...")
         src = extract_tarball(tb["harfbuzz"], src_root / "harfbuzz")
         bld = src / "build"
         run(["meson", "setup", str(bld), *meson_env_flags(prefix, sdk_path),
@@ -406,7 +495,7 @@ def build_all(work_root: Path, jobs: int, force: bool = False):
 
     # 8. libass 0.17.5
     if not step_done(stamps, "libass", key_for("libunibreak", "freetype", "fribidi", "harfbuzz", "libass")):
-        print("\n==> [8/17] Building libass 0.17.5...", flush=True)
+        log("\n==> [8/17] Building libass 0.17.5...")
         src = extract_tarball(tb["libass"], src_root / "libass")
         run([
             "./configure", f"--prefix={prefix}", "--enable-static", "--disable-shared", "--with-pic",
@@ -420,10 +509,10 @@ def build_all(work_root: Path, jobs: int, force: bool = False):
 
     # 9. uchardet 0.0.8
     if not step_done(stamps, "uchardet", key_for("uchardet")):
-        print("\n==> [9/17] Building uchardet 0.0.8...", flush=True)
+        log("\n==> [9/17] Building uchardet 0.0.8...")
         src = extract_tarball(tb["uchardet"], src_root / "uchardet")
         bld = src / "build"
-        run(["cmake", "-S", str(src), "-B", str(bld), *cmake_common_args(prefix, sdk_path),
+        run(["cmake", "-S", str(src), "-B", str(bld), *cmake_common_args(prefix, sdk_path, tools),
              "-DBUILD_SHARED_LIBS=OFF", "-DBUILD_STATIC=ON", "-DBUILD_BINARY=OFF"], env=env)
         run(["cmake", "--build", str(bld), f"-j{jobs}"], env=env)
         run(["cmake", "--install", str(bld)], env=env)
@@ -431,7 +520,7 @@ def build_all(work_root: Path, jobs: int, force: bool = False):
 
     # 10. lcms2 2.17
     if not step_done(stamps, "lcms2", key_for("lcms2")):
-        print("\n==> [10/17] Building lcms2 2.17...", flush=True)
+        log("\n==> [10/17] Building lcms2 2.17...")
         src = extract_tarball(tb["lcms2"], src_root / "lcms2")
         bld = src / "build"
         run(["meson", "setup", str(bld), *meson_env_flags(prefix, sdk_path),
@@ -441,7 +530,7 @@ def build_all(work_root: Path, jobs: int, force: bool = False):
 
     # 11. dav1d 1.5.3
     if not step_done(stamps, "dav1d", key_for("dav1d")):
-        print("\n==> [11/17] Building dav1d 1.5.3...", flush=True)
+        log("\n==> [11/17] Building dav1d 1.5.3...")
         src = extract_tarball(tb["dav1d"], src_root / "dav1d")
         bld = src / "build"
         run(["meson", "setup", str(bld), *meson_env_flags(prefix, sdk_path),
@@ -452,16 +541,26 @@ def build_all(work_root: Path, jobs: int, force: bool = False):
 
     # 12. libdovi 3.3.2 (pinned Cargo.lock + vendored Rust crates for complete corresponding source)
     vendor_tarball = tarballs_dir / "libdovi-3.3.2-vendor.tar.gz"
+    expected_vendor_sha = manifest.get("libdovi_vendor_sha256")
     if not step_done(stamps, "libdovi", key_for("libdovi")):
-        print("\n==> [12/17] Building libdovi 3.3.2 (stable Rust, --locked, vendored crates)...", flush=True)
+        log("\n==> [12/17] Building libdovi 3.3.2 (stable Rust, --locked, vendored crates)...")
         src = extract_tarball(tb["libdovi"], src_root / "libdovi")
         dovi_dir = src / "dolby_vision"
         vendor_dir = src / "vendor"
+        e = env.copy()
+        e["RUSTFLAGS"] = "-C panic=abort"
+        e["CARGO_HOME"] = str(work_root / "cargo-home")
         if vendor_tarball.is_file():
+            if expected_vendor_sha:
+                actual_v = sha256_file(vendor_tarball)
+                if actual_v != expected_vendor_sha:
+                    sys.exit(f"SHA-256 mismatch for {vendor_tarball}: expected {expected_vendor_sha}, got {actual_v}")
             with tarfile.open(vendor_tarball, "r:gz") as tf:
-                tf.extractall(src, filter="tar")
+                safe_extract_tar(tf, src)
         else:
-            run(["cargo", "vendor", "--locked", str(vendor_dir)], cwd=dovi_dir, env=env)
+            if offline:
+                sys.exit(f"Missing {vendor_tarball} in --offline mode")
+            run(["cargo", "vendor", "--locked", str(vendor_dir)], cwd=dovi_dir, env=e)
             tmp_v = tarballs_dir / "libdovi-3.3.2-vendor.tar.gz.tmp"
             with tarfile.open(tmp_v, "w:gz") as tf:
                 tf.add(vendor_dir, arcname="vendor")
@@ -471,12 +570,9 @@ def build_all(work_root: Path, jobs: int, force: bool = False):
         cargo_cfg_dir.mkdir(exist_ok=True)
         (cargo_cfg_dir / "config.toml").write_text(
             '[source.crates-io]\nreplace-with = "vendored-sources"\n\n'
-            f'[source.vendored-sources]\ndirectory = "{vendor_dir}"\n',
+            f'[source.vendored-sources]\ndirectory = {json.dumps(str(vendor_dir))}\n',
             encoding="utf-8",
         )
-        e = env.copy()
-        e["RUSTFLAGS"] = "-C panic=abort"
-        e["CARGO_HOME"] = str(work_root / "cargo-home")
         run([
             "cargo", "cinstall", "--offline", "--locked", "--release",
             "--no-default-features", "--features=capi",
@@ -489,7 +585,7 @@ def build_all(work_root: Path, jobs: int, force: bool = False):
     # 13a. Vulkan-Headers + SPIRV-Headers + SPIRV-Tools + SPIRV-Cross
     spv_key = key_for("Vulkan-Headers", "SPIRV-Headers", "SPIRV-Tools", "SPIRV-Cross")
     if not step_done(stamps, "spirv-deps", spv_key):
-        print("\n==> [13a/17] Building Vulkan-Headers, SPIRV-Headers, SPIRV-Tools & SPIRV-Cross...", flush=True)
+        log("\n==> [13a/17] Building Vulkan-Headers, SPIRV-Headers, SPIRV-Tools & SPIRV-Cross...")
         vk_hdr_src = extract_tarball(tb["Vulkan-Headers"], src_root / "Vulkan-Headers")
         for sub in ("vulkan", "vk_video"):
             dst = prefix / "include" / sub
@@ -499,13 +595,13 @@ def build_all(work_root: Path, jobs: int, force: bool = False):
 
         spv_hdr_src = extract_tarball(tb["SPIRV-Headers"], src_root / "SPIRV-Headers")
         spv_hdr_bld = spv_hdr_src / "build"
-        run(["cmake", "-S", str(spv_hdr_src), "-B", str(spv_hdr_bld), *cmake_common_args(prefix, sdk_path),
+        run(["cmake", "-S", str(spv_hdr_src), "-B", str(spv_hdr_bld), *cmake_common_args(prefix, sdk_path, tools),
              "-DSPIRV_HEADERS_ENABLE_TESTS=OFF", "-DSPIRV_HEADERS_ENABLE_INSTALL=ON"], env=env)
         run(["cmake", "--install", str(spv_hdr_bld)], env=env)
 
         spv_tools_src = extract_tarball(tb["SPIRV-Tools"], src_root / "SPIRV-Tools")
         spv_tools_bld = spv_tools_src / "build"
-        run(["cmake", "-S", str(spv_tools_src), "-B", str(spv_tools_bld), *cmake_common_args(prefix, sdk_path),
+        run(["cmake", "-S", str(spv_tools_src), "-B", str(spv_tools_bld), *cmake_common_args(prefix, sdk_path, tools),
              "-DBUILD_SHARED_LIBS=OFF", "-DSPIRV_SKIP_EXECUTABLES=ON", "-DSPIRV_SKIP_TESTS=ON",
              "-DSPIRV_WERROR=OFF", f"-DSPIRV-Headers_SOURCE_DIR={spv_hdr_src}"], env=env)
         run(["cmake", "--build", str(spv_tools_bld), f"-j{jobs}"], env=env)
@@ -541,7 +637,7 @@ def build_all(work_root: Path, jobs: int, force: bool = False):
             sc_objs.append(obj)
             sc_cmds.append([*sc_flags, "-c", str(spv_cross_src / fname), "-o", str(obj)])
         with ThreadPoolExecutor(max_workers=jobs) as ex:
-            list(ex.map(lambda c: subprocess.run(c, check=True, env=env), sc_cmds))
+            list(ex.map(lambda c: subprocess.run(c, check=True, env=env, stdout=sys.stderr), sc_cmds))
         spv_cross_lib = prefix / "lib" / "libSPIRVCross.a"
         spv_cross_lib.unlink(missing_ok=True)
         run(["/usr/bin/ar", "rcs", str(spv_cross_lib), *[str(o) for o in sc_objs]], env=env)
@@ -550,7 +646,7 @@ def build_all(work_root: Path, jobs: int, force: bool = False):
     # 13b. MoltenVK 1.4.2
     mvk_key = key_for("Vulkan-Headers", "SPIRV-Headers", "SPIRV-Tools", "SPIRV-Cross", "cereal", "MoltenVK")
     if not step_done(stamps, "moltenvk", mvk_key):
-        print("\n==> [13b/17] Building MoltenVK 1.4.2...", flush=True)
+        log("\n==> [13b/17] Building MoltenVK 1.4.2...")
         spv_cross_src = extract_tarball(tb["SPIRV-Cross"], src_root / "SPIRV-Cross")
         cereal_src = extract_tarball(tb["cereal"], src_root / "cereal")
         mvk_src = extract_tarball(tb["MoltenVK"], src_root / "MoltenVK")
@@ -599,7 +695,7 @@ def build_all(work_root: Path, jobs: int, force: bool = False):
             + sorted((mvk_src / "MoltenVKShaderConverter" / "MoltenVKShaderConverter").rglob("*.cpp"))
             + [mvk_src / "Common" / "MVKOSExtensions.mm"]
         )
-        print(f"  Compiling {len(mvk_sources)} MoltenVK 1.4.2 translation units...", flush=True)
+        log(f"  Compiling {len(mvk_sources)} MoltenVK 1.4.2 translation units...")
         mvk_objs = []
         mvk_cmds = []
         for idx, sfile in enumerate(mvk_sources):
@@ -622,7 +718,7 @@ def build_all(work_root: Path, jobs: int, force: bool = False):
             ]
             mvk_cmds.append(cmd)
         with ThreadPoolExecutor(max_workers=jobs) as ex:
-            list(ex.map(lambda c: subprocess.run(c, check=True, env=env), mvk_cmds))
+            list(ex.map(lambda c: subprocess.run(c, check=True, env=env, stdout=sys.stderr), mvk_cmds))
 
         mvk_lib = prefix / "lib" / "libMoltenVK.a"
         mvk_lib.unlink(missing_ok=True)
@@ -647,10 +743,10 @@ def build_all(work_root: Path, jobs: int, force: bool = False):
 
     # 14. glslang 16.2.0 (for libplacebo runtime GLSL->SPIR-V compilation: Anime4K + CAS + gpu-next)
     if not step_done(stamps, "glslang", key_for("glslang")):
-        print("\n==> [14/17] Building glslang 16.2.0...", flush=True)
+        log("\n==> [14/17] Building glslang 16.2.0...")
         src = extract_tarball(tb["glslang"], src_root / "glslang")
         bld = src / "build"
-        run(["cmake", "-S", str(src), "-B", str(bld), *cmake_common_args(prefix, sdk_path),
+        run(["cmake", "-S", str(src), "-B", str(bld), *cmake_common_args(prefix, sdk_path, tools),
              "-DBUILD_SHARED_LIBS=OFF", "-DENABLE_OPT=OFF", "-DENABLE_GLSLANG_BINARIES=OFF",
              "-DENABLE_CTEST=OFF", "-DENABLE_HLSL=OFF", "-DBUILD_EXTERNAL=OFF",
              "-DALLOW_EXTERNAL_SPIRV_TOOLS=OFF"], env=env)
@@ -665,7 +761,7 @@ def build_all(work_root: Path, jobs: int, force: bool = False):
         "markupsafe", "libplacebo-Vulkan-Headers", "libplacebo",
     ) + "|" + lp_patch_hash).encode()).hexdigest()
     if not step_done(stamps, "libplacebo", lp_key):
-        print("\n==> [15/17] Building libplacebo 7.387.0...", flush=True)
+        log("\n==> [15/17] Building libplacebo 7.387.0...")
         src = extract_tarball(tb["libplacebo"], src_root / "libplacebo")
         run(["patch", "-p1", "-i", str(LIBPLACEBO_PATCH_PATH)], cwd=src, env=env)
         # Populate pinned 3rdparty submodules strictly from our verified tarballs
@@ -749,7 +845,7 @@ def build_all(work_root: Path, jobs: int, force: bool = False):
     patch_hash = sha256_file(MPV_PATCH_PATH)
     mpv_key = hashlib.sha256((key_for("ffmpeg", "libplacebo", "uchardet", "mpv") + "|" + patch_hash).encode()).hexdigest()
     if not step_done(stamps, "mpv", mpv_key):
-        print("\n==> [17/17] Building mpv 0.42.0 (with source MoltenVK context & resize patch)...", flush=True)
+        log("\n==> [17/17] Building mpv 0.42.0 (with source MoltenVK context & resize patch)...")
         src = extract_tarball(tb["mpv"], src_root / "mpv")
         run(["patch", "-p1", "-i", str(MPV_PATCH_PATH)], cwd=src, env=env)
         bld = src / "build"
@@ -772,7 +868,7 @@ def build_all(work_root: Path, jobs: int, force: bool = False):
         mark_done(stamps, "mpv", mpv_key)
 
     # 18. Link unified self-contained arm64 macOS 14.0+ libmpv.2.dylib
-    print("\n==> Linking unified arm64 macOS 14.0+ libmpv.2.dylib...", flush=True)
+    log("\n==> Linking unified arm64 macOS 14.0+ libmpv.2.dylib...")
     libmpv_a = prefix / "lib" / "libmpv.a"
     if not libmpv_a.is_file():
         sys.exit(f"Missing {libmpv_a}")
@@ -842,7 +938,11 @@ def build_all(work_root: Path, jobs: int, force: bool = False):
     meta = collect_build_metadata(manifest, dylib_path, link_map, vendor_tarball, sdk_path, env)
     (out_dir / "BUILD_METADATA.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
     save_config_artifact(artifacts, "BUILD_METADATA.json", out_dir / "BUILD_METADATA.json")
-    sanitized_map = link_map.read_text(encoding="utf-8", errors="ignore").replace(str(PROJECT_DIR), "<lumino-root>")
+    sanitized_map = (
+        link_map.read_text(encoding="utf-8", errors="ignore")
+        .replace(str(work_root), "<work-root>")
+        .replace(str(PROJECT_DIR), "<lumino-root>")
+    )
     map_dst = artifacts / "libmpv.link.map"
     map_dst.parent.mkdir(parents=True, exist_ok=True)
     map_dst.write_text(sanitized_map, encoding="utf-8")
@@ -850,7 +950,7 @@ def build_all(work_root: Path, jobs: int, force: bool = False):
     stamp_file.write_text(want_stamp + "\n", encoding="utf-8")
 
     sz_mb = dylib_path.stat().st_size / (1024 * 1024)
-    print(f"\n==> SUCCESS: Built self-contained libmpv.2.dylib ({sz_mb:.2f} MiB) at {dylib_path}", file=sys.stderr, flush=True)
+    log(f"\n==> SUCCESS: Built self-contained libmpv.2.dylib ({sz_mb:.2f} MiB) at {dylib_path}")
     return out_dir
 
 
@@ -877,7 +977,7 @@ def audit_dylib(dylib_path: Path):
         sys.exit(f"Disallowed non-system dynamic dependencies in {dylib_path}: {bad}")
     if any("/usr/lib/libhvf.dylib" == d for d in dylibs):
         sys.exit(f"Found macOS 15.4+ libhvf.dylib in {dylib_path}")
-    print(f"  Audit OK: arm64, minos={minos}, {len(dylibs)} system-only dynamic libs, ZERO /opt/homebrew refs.", flush=True)
+    log(f"  Audit OK: arm64, minos={minos}, {len(dylibs)} system-only dynamic libs, ZERO /opt/homebrew refs.")
 
 
 def collect_build_metadata(manifest, dylib_path: Path, link_map: Path, vendor_tarball: Path, sdk_path: str, env: dict):
@@ -947,13 +1047,13 @@ def archive_corresponding_source(work_root: Path, output_tar_gz: Path):
         stage.mkdir(parents=True)
 
         # 1. Clean reviewed Lumino source
-        run(["python3", str(SCRIPT_DIR / "source_release.py"), str(stage / "LuminoMac")])
+        run([sys.executable, str(SCRIPT_DIR / "source_release.py"), str(stage / "LuminoMac")])
 
         # 2. All verified upstream source tarballs + libdovi vendor crates
         up_dst = stage / "upstream-sources"
         up_dst.mkdir()
         for comp in manifest["components"]:
-            src = ensure_tarball(comp, tarballs_dir)
+            src = ensure_tarball(comp, tarballs_dir, offline=True)
             shutil.copy2(src, up_dst / src.name)
         shutil.copy2(vendor_tarball, up_dst / vendor_tarball.name)
 
@@ -962,11 +1062,13 @@ def archive_corresponding_source(work_root: Path, output_tar_gz: Path):
         if artifacts_dir.is_dir():
             shutil.copytree(artifacts_dir, ev_dst)
             root_str = str(PROJECT_DIR)
+            work_str = str(work_root)
             for p in ev_dst.rglob("*"):
                 if p.is_file() and p.suffix in (".h", ".map", ".json", ".txt"):
                     txt = p.read_text(encoding="utf-8", errors="ignore")
-                    if root_str in txt:
-                        p.write_text(txt.replace(root_str, "<lumino-root>"), encoding="utf-8")
+                    new_txt = txt.replace(work_str, "<work-root>").replace(root_str, "<lumino-root>")
+                    if new_txt != txt:
+                        p.write_text(new_txt, encoding="utf-8")
 
         # 4. Top-level instructions
         (stage / "README-CORRESPONDING-SOURCE.txt").write_text(
@@ -982,7 +1084,7 @@ def archive_corresponding_source(work_root: Path, output_tar_gz: Path):
             "To rebuild libmpv.2.dylib completely offline from this archive on Apple Silicon macOS:\n"
             "  1. Copy upstream-sources/* into LuminoMac/.build/source-build/tarballs/\n"
             "  2. cd LuminoMac\n"
-            "  3. python3 Scripts/build_libmpv_from_source.py\n"
+            "  3. python3 Scripts/build_libmpv_from_source.py --offline\n"
             "  4. CODESIGN_IDENTITY=- bash Scripts/bundle_app.sh --standalone ../Lumino.app\n",
             encoding="utf-8",
         )
@@ -995,8 +1097,8 @@ def archive_corresponding_source(work_root: Path, output_tar_gz: Path):
     digest = sha256_file(output_tar_gz)
     output_tar_gz.with_suffix(".gz.sha256").write_text(f"{digest}  {output_tar_gz.name}\n", encoding="utf-8")
     sz_mb = output_tar_gz.stat().st_size / (1024 * 1024)
-    print(f"==> Corresponding Source archive ready ({sz_mb:.1f} MiB): {output_tar_gz}", flush=True)
-    print(f"    SHA-256: {digest}", flush=True)
+    log(f"==> Corresponding Source archive ready ({sz_mb:.1f} MiB): {output_tar_gz}")
+    log(f"    SHA-256: {digest}")
 
 
 def main():
@@ -1009,10 +1111,12 @@ def main():
                         help="Skip building and only package Complete Corresponding Source")
     parser.add_argument("--force", action="store_true",
                         help="Force re-linking even if output stamp matches")
+    parser.add_argument("--offline", action="store_true",
+                        help="Refuse network downloads; require all tarballs and libdovi vendor archive locally")
     args = parser.parse_args()
 
     if not args.archive_only:
-        out_dir = build_all(args.work_dir.resolve(), args.jobs, force=args.force)
+        out_dir = build_all(args.work_dir.resolve(), args.jobs, force=args.force, offline=args.offline)
         if args.archive_source is None:
             print(out_dir)
     if args.archive_source is not None:

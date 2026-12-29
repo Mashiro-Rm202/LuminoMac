@@ -18,7 +18,10 @@ final class DanmakuService {
     init(session: URLSession) { self.session = session }
 
     private init() {
-        let cfg = URLSessionConfiguration.default
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.httpCookieStorage = nil
+        cfg.urlCredentialStorage = nil
+        cfg.urlCache = nil
         cfg.timeoutIntervalForRequest = 15
         cfg.timeoutIntervalForResource = 30
         cfg.httpAdditionalHeaders = [
@@ -400,23 +403,33 @@ final class DanmakuService {
         return mixed
     }
 
-    private func signWBIParams(_ params: [String: String]) async -> [URLQueryItem] {
+    private static let wbiUnreserved: CharacterSet = {
+        var cs = CharacterSet()
+        cs.insert(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~")
+        return cs
+    }()
+
+    /// RFC 3986 encodeURIComponent-compatible WBI signing (encodes ':', '/', ';', '+', ',' with uppercase hex).
+    static func encodeWBIComponent(_ raw: String) -> String {
+        raw.addingPercentEncoding(withAllowedCharacters: wbiUnreserved) ?? raw
+    }
+
+    static func buildSignedWBIQuery(_ params: [String: String], mixinKey: String?, timestamp: Int) -> String {
         var all = params
-        all["wts"] = "\(Int(Date().timeIntervalSince1970))"
-        let filtered = all.sorted { $0.key < $1.key }.map { key, value -> (String, String) in
+        all["wts"] = "\(timestamp)"
+        let encoded = all.sorted { $0.key < $1.key }.map { key, value -> String in
             let cleanVal = value.replacingOccurrences(of: #"[!'()*]"#, with: "", options: .regularExpression)
-            return (key, cleanVal)
-        }
-        var items = filtered.map { URLQueryItem(name: $0.0, value: $0.1) }
-        if let mixinKey = await getWBIMixinKey() {
-            var comps = URLComponents()
-            comps.queryItems = items
-            let queryStr = (comps.percentEncodedQuery ?? "") + mixinKey
-            let digest = Insecure.MD5.hash(data: Data(queryStr.utf8))
-            let sign = digest.map { String(format: "%02x", $0) }.joined()
-            items.append(URLQueryItem(name: "w_rid", value: sign))
-        }
-        return items
+            return "\(encodeWBIComponent(key))=\(encodeWBIComponent(cleanVal))"
+        }.joined(separator: "&")
+        guard let mixinKey else { return encoded }
+        let digest = Insecure.MD5.hash(data: Data((encoded + mixinKey).utf8))
+        let sign = digest.map { String(format: "%02x", $0) }.joined()
+        return "\(encoded)&w_rid=\(sign)"
+    }
+
+    private func signWBIQuery(_ params: [String: String]) async -> String {
+        let mixinKey = await getWBIMixinKey()
+        return Self.buildSignedWBIQuery(params, mixinKey: mixinKey, timestamp: Int(Date().timeIntervalSince1970))
     }
 
     private func searchBilibili(keyword: String, episodeNumber: Int?) async -> (candidates: [DanmakuCandidate], warning: String?) {
@@ -426,7 +439,7 @@ final class DanmakuService {
         // 1. Search bangumi & movies (media_bangumi + media_ft)
         for searchType in ["media_bangumi", "media_ft"] {
             guard var comps = URLComponents(string: "https://api.bilibili.com/x/web-interface/wbi/search/type") else { continue }
-            comps.queryItems = await signWBIParams([
+            comps.percentEncodedQuery = await signWBIQuery([
                 "search_type": searchType,
                 "keyword": keyword,
                 "page": "1"
@@ -513,7 +526,7 @@ final class DanmakuService {
         // 2. Fallback: search regular videos if bangumi returned nothing
         if candidates.isEmpty {
             if var comps = URLComponents(string: "https://api.bilibili.com/x/web-interface/wbi/search/type") {
-                comps.queryItems = await signWBIParams([
+                comps.percentEncodedQuery = await signWBIQuery([
                     "search_type": "video",
                     "keyword": keyword,
                     "page": "1"
@@ -617,9 +630,9 @@ final class DanmakuService {
                             guard let url = URL(string: "https://api.bilibili.com/x/v2/dm/web/seg.so?type=1&oid=\(id)&segment_index=\(index)") else { return nil }
                             var request = URLRequest(url: url, timeoutInterval: 7)
                             request.setValue("https://www.bilibili.com/", forHTTPHeaderField: "Referer")
-                            guard let (data, response) = try? await self.fetch(request),
+                            guard let (data, response) = try? await self.fetch(request, limit: Self.segmentPayloadLimit),
                                   (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
-                            return try? BiliSegment.decode(data, index: index)
+                            return try? BiliSegment.decode(data, index: index, maxRows: Self.segmentRowLimit, maxBytes: Self.segmentByteLimit)
                         }
                     }
                     guard let result = try await group.next() else { break }
@@ -696,11 +709,14 @@ final class DanmakuService {
     }
 
     static let payloadLimit = 32 * 1024 * 1024
+    static let segmentPayloadLimit = 8 * 1024 * 1024
+    static let segmentRowLimit = 50_000
+    static let segmentByteLimit = 8 * 1024 * 1024
 
-    private func fetch(_ req: URLRequest) async throws -> (Data, URLResponse) {
+    private func fetch(_ req: URLRequest, limit: Int = DanmakuService.payloadLimit) async throws -> (Data, URLResponse) {
         guard let url = req.url else { throw URLError(.badURL) }
         let policy = OriginPolicy(url, allowSelfSigned: false, allowsPublicRedirect: true)
-        return try await LimitedTransfer(policy, limit: Self.payloadLimit).fetch(req, in: session)
+        return try await LimitedTransfer(policy, limit: limit).fetch(req, in: session)
     }
 
     func streamInflate(_ source: Data, limit: Int = DanmakuService.payloadLimit) -> Data? {
@@ -977,31 +993,72 @@ final class DanmakuService {
         return snapshot()
     }
 
+    private struct TencentSegmentPayload: Decodable {
+        static let segmentNameKey = CodingUserInfoKey(rawValue: "tencentSegmentName")
+        private enum RootKey: String, CodingKey { case barrage_list }
+        private enum RowKey: String, CodingKey { case content, time_offset, id, content_style }
+        private struct Style: Decodable { let color: String? }
+        private struct Skip: Decodable {}
+        let comments: [DanmakuComment]
+
+        init(from decoder: Decoder) throws {
+            let name = Self.segmentNameKey.flatMap { decoder.userInfo[$0] as? String } ?? ""
+            let root = try decoder.container(keyedBy: RootKey.self)
+            var list = try root.nestedUnkeyedContainer(forKey: .barrage_list)
+            var out: [DanmakuComment] = []
+            var remainingRows = DanmakuService.segmentRowLimit
+            var remainingBytes = DanmakuService.segmentByteLimit
+            while !list.isAtEnd {
+                try Task.checkCancellation()
+                let index = list.currentIndex
+                guard let row = try? list.nestedContainer(keyedBy: RowKey.self) else {
+                    _ = try? list.decode(Skip.self)
+                    continue
+                }
+                guard let text = try? row.decode(String.self, forKey: .content), !text.isEmpty else { continue }
+                let time: Double
+                if let d = try? row.decode(Double.self, forKey: .time_offset) {
+                    time = d
+                } else if let s = try? row.decode(String.self, forKey: .time_offset), let d = Double(s) {
+                    time = d
+                } else {
+                    continue
+                }
+                guard time.isFinite else { continue }
+                let rawId = (try? row.decode(String.self, forKey: .id))
+                    ?? (try? row.decode(Int64.self, forKey: .id)).map(String.init)
+                    ?? ""
+                let id = rawId.isEmpty || rawId == "<null>" ? "anonymous:\(name):\(index)" : rawId
+                var colorHex: UInt32 = 0xFFFFFF
+                if let styleStr = try? row.decode(String.self, forKey: .content_style),
+                   let styleData = styleStr.data(using: .utf8),
+                   let styleObj = try? JSONDecoder().decode(Style.self, from: styleData),
+                   let hexStr = styleObj.color {
+                    colorHex = UInt32(hexStr.trimmingCharacters(in: CharacterSet(charactersIn: "#")), radix: 16) ?? colorHex
+                }
+                let comment = DanmakuComment(id: "qq:\(id)", time: time / 1000.0, mode: .scroll, colorHex: colorHex,
+                                             text: text, source: "qq")
+                let cost = comment.text.utf8.count + comment.id.utf8.count + comment.source.utf8.count
+                guard remainingRows > 0, cost <= remainingBytes else { break }
+                remainingRows -= 1
+                remainingBytes -= cost
+                out.append(comment)
+            }
+            comments = out
+        }
+    }
+
     private func tencentSegment(vid: String, name: String) async throws -> [DanmakuComment]? {
         try Task.checkCancellation()
         guard let url = URL(string: "https://dm.video.qq.com/barrage/segment/\(vid)/\(name)") else { return nil }
         var req = URLRequest(url: url)
         req.setValue("https://v.qq.com/", forHTTPHeaderField: "Referer")
-        guard let (data, response) = try? await fetch(req),
-              let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let list = json["barrage_list"] as? [[String: Any]] else { return nil }
+        guard let (data, response) = try? await fetch(req, limit: Self.segmentPayloadLimit),
+              let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return nil }
         try Task.checkCancellation()
-        return list.enumerated().compactMap { index, row -> DanmakuComment? in
-            guard let text = row["content"] as? String, !text.isEmpty,
-                  let time = Double("\(row["time_offset"] ?? 0)"), time.isFinite else { return nil }
-            let identifier = row["id"].map { "\($0)" } ?? ""
-            let id = identifier.isEmpty || identifier == "<null>" ? "anonymous:\(name):\(index)" : identifier
-            var colorHex: UInt32 = 0xFFFFFF
-            if let styleStr = row["content_style"] as? String,
-               let styleData = styleStr.data(using: .utf8),
-               let styleObj = try? JSONSerialization.jsonObject(with: styleData) as? [String: Any],
-               let hexStr = styleObj["color"] as? String {
-                colorHex = UInt32(hexStr.trimmingCharacters(in: CharacterSet(charactersIn: "#")), radix: 16) ?? colorHex
-            }
-            return DanmakuComment(id: "qq:\(id)", time: time / 1000.0, mode: .scroll, colorHex: colorHex,
-                                  text: text, source: "qq")
-        }
+        let decoder = JSONDecoder()
+        if let key = TencentSegmentPayload.segmentNameKey { decoder.userInfo[key] = name }
+        return try? decoder.decode(TencentSegmentPayload.self, from: data).comments
     }
 
     // MARK: - Dandanplay Compatible API
@@ -1130,6 +1187,7 @@ final class DanmakuService {
     private struct DandanPayload: Decodable {
         static let sourceKey = CodingUserInfoKey(rawValue: "commentSource")
         private enum Key: String, CodingKey { case comments, p, m, cid }
+        private struct Skip: Decodable {}
         let result: CommentResult
 
         init(from decoder: Decoder) throws {
@@ -1142,7 +1200,10 @@ final class DanmakuService {
             while !rows.isAtEnd {
                 try Task.checkCancellation()
                 let index = rows.currentIndex
-                let row = try rows.nestedContainer(keyedBy: Key.self)
+                guard let row = try? rows.nestedContainer(keyedBy: Key.self) else {
+                    _ = try? rows.decode(Skip.self)
+                    continue
+                }
                 guard let p = try? row.decode(String.self, forKey: .p),
                       let text = try? row.decode(String.self, forKey: .m), !text.isEmpty else { continue }
                 let parts = p.split(separator: ",")
@@ -1213,7 +1274,10 @@ private final class BilibiliXMLParser: NSObject, XMLParserDelegate {
     }
 
     func parser(_ parser: XMLParser, foundCharacters string: String) {
-        if currentP != nil {
+        if Task.isCancelled { parser.abortParsing(); return }
+        guard currentP != nil else { return }
+        let maxSingleBytes = min(8192, budget.remainingBytes)
+        if currentText.utf8.count < maxSingleBytes {
             currentText += string
         }
     }
@@ -1290,9 +1354,16 @@ enum BiliSegment {
         }
     }
 
-    static func decode(_ data: Data, index: Int) throws -> [DanmakuComment] {
+    static func decode(
+        _ data: Data,
+        index: Int,
+        maxRows: Int = DanmakuService.segmentRowLimit,
+        maxBytes: Int = DanmakuService.segmentByteLimit
+    ) throws -> [DanmakuComment] {
         var reply = Reader(bytes: data)
         var rows: [DanmakuComment] = []
+        var remainingRows = maxRows
+        var remainingBytes = maxBytes
         while !reply.bytes.isEmpty {
             try Task.checkCancellation()
             let field = try reply.field()
@@ -1315,9 +1386,14 @@ enum BiliSegment {
             }
             guard !text.isEmpty, ms <= Int32.max else { continue }
             if idString.isEmpty { idString = id == 0 ? "\(index)-\(rows.count)" : "\(id)" }
-            rows.append(DanmakuComment(id: "bilibili:\(idString)", time: Double(ms) / 1000,
-                                       mode: mode == 4 ? .bottom : mode == 5 ? .top : .scroll,
-                                       colorHex: color, text: text, source: "bilibili"))
+            let comment = DanmakuComment(id: "bilibili:\(idString)", time: Double(ms) / 1000,
+                                         mode: mode == 4 ? .bottom : mode == 5 ? .top : .scroll,
+                                         colorHex: color, text: text, source: "bilibili")
+            let cost = comment.text.utf8.count + comment.id.utf8.count + comment.source.utf8.count
+            guard remainingRows > 0, cost <= remainingBytes else { break }
+            remainingRows -= 1
+            remainingBytes -= cost
+            rows.append(comment)
         }
         return rows
     }

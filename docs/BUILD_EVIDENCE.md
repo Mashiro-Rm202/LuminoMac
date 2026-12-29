@@ -1,15 +1,15 @@
-# 构建与链接证据 · macOS arm64（v1.7.0 全量源码自编译）
+# 构建与链接证据 · macOS arm64（v1.7.1 全量源码自编译）
 
 2026-12-29 · 配方 `lumino-source-arm64-macos14-v1` · 目标 `arm64-apple-macos14.0` · [源码清单](../Scripts/source-deps.json) · [依赖审计](DEPENDENCY_AUDIT.md)
 
-本版本播放库 `libmpv.2.dylib` 由 `Scripts/build_libmpv_from_source.py` 在隔离前缀（`PKG_CONFIG_LIBDIR` 严格隔离，屏蔽 `/opt/homebrew` 与 `/usr/local` 依赖发现）中完全从官方上游源码包离线编译，并以 `-Wl,-force_load libmpv.a` + `-Wl,-dead_strip` + 显式 29 个静态归档白名单 + `-Wl,-exported_symbols_list`（仅导出 `_mpv_*` 公共 C API）链接生成。
+本版本播放库 `libmpv.2.dylib` 由 `Scripts/build_libmpv_from_source.py` 在隔离前缀（`PKG_CONFIG_LIBDIR` 严格隔离，屏蔽 `/opt/homebrew` 与 `/usr/local` 依赖发现）中完全从官方上游源码包离线编译，并以 `-Wl,-force_load libmpv.a` + `-Wl,-dead_strip` + 显式 30 个静态归档白名单 + `-Wl,-exported_symbols_list`（仅导出 `_mpv_*` 公共 C API）链接生成。
 
 ## 最终产物与工具链指纹
 
 项目 | 值
 ---|---
 产物文件 | `libmpv.2.dylib`（`36,908,240` 字节 / `35.20 MiB`）
-产物 SHA-256 | `03823a8dd3a2b930c98d4e4e7a2dca5110b2e4e99c9843b5c0db9454b2750181`
+未签名前链接产物 SHA-256 | `9699671dbfb76606b156ea1e85afec566ce676380a1a18da6aee2300de6158ec`（打包进 `Lumino.app` 后经 `codesign` 临时签名会更新 Mach-O 签名段）
 架构与最低系统 | `arm64` · `minos 14.0` · `25` 个 Apple 系统动态库 · 零外部路径引用
 运行时探针 | `mpv-version = mpv v0.42.0` · `ffmpeg-version = n9.1` · GnuTLS 默认根证书 `/etc/ssl/cert.pem`
 构建主机与 SDK | Apple Silicon (`arm64`) · `MacOSX26.5.sdk`

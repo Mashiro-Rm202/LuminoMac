@@ -123,6 +123,10 @@ private final class StoreDiskWriter: @unchecked Sendable {
         try saveQueue.sync { try vault.hydrate(&snapshot) }
     }
 
+    func verify(_ snapshot: PersistedStore) throws {
+        try saveQueue.sync { try vault.verify(snapshot) }
+    }
+
     init(storeURL: URL, backupStoreURL: URL, credentials: CredentialStorage) {
         vault = CredentialVault(credentials)
         self.storeURL = storeURL
@@ -385,10 +389,10 @@ final class AppStore: ObservableObject {
                     }
                     if primary.droppedCorruptItemCount > 0 {
                         let copy = try preserveCopy(storeURL, prefix: "store.partial")
-                        if var backup, backup.missingSections.isEmpty, backup.droppedCorruptItemCount == 0 {
+                        if let backup, backup.missingSections.isEmpty, backup.droppedCorruptItemCount == 0 {
                             let prefix: String
                             do {
-                                try diskWriter.hydrate(&backup)
+                                try diskWriter.verify(backup)
                                 prefix = "store.last-good"
                             } catch is CredentialError {
                                 prefix = "store.unverified-backup"

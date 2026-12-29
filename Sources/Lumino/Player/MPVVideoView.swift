@@ -302,6 +302,7 @@ final class MPVMetalHostNSView: NSView {
         let edr = currentDisplayEDR()
         controller.attachMetalLayer(
             metalLayer,
+            hostView: self,
             enableHDRNativeOutput: enableHDRNativeOutput,
             currentDisplayEDR: edr.current,
             maxPotentialDisplayEDR: edr.maxPotential

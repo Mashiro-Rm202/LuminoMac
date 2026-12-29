@@ -22,9 +22,10 @@ final class EmbyTransport: @unchecked Sendable {
         // Leave proxy authentication and HTTPS proxy negotiation to the system.
         guard let proxy = URL(string: raw), proxy.scheme?.lowercased() == "http",
               let host = proxy.host, proxy.user == nil, proxy.password == nil else { return system }
-        return lock.withLock {
+        let result: (session: URLSession, displaced: URLSession?) = lock.withLock {
             let key = ObjectIdentifier(system)
-            if let cached = routes[key], cached.0 == raw { return cached.1 }
+            if let cached = routes[key], cached.0 == raw { return (cached.1, nil) }
+            let previous = routes[key]?.1
             let config = system.configuration
             let port = proxy.port ?? 80
             config.connectionProxyDictionary = [
@@ -34,8 +35,10 @@ final class EmbyTransport: @unchecked Sendable {
             ]
             let session = URLSession(configuration: config)
             routes[key] = (raw, session)
-            return session
+            return (session, previous)
         }
+        result.displaced?.finishTasksAndInvalidate()
+        return result.session
     }
 
     static func directSession(_ system: URLSession) -> URLSession {
@@ -101,7 +104,9 @@ final class OriginPolicy: NSObject, URLSessionTaskDelegate, Sendable {
         }
         let sensitive = ["api_key", "x-emby-token", "token", "access_token"]
         let secrets = URLComponents(url: origin, resolvingAgainstBaseURL: false)?.queryItems?
-            .filter { sensitive.contains($0.name.lowercased()) }.compactMap(\.value) ?? []
+            .filter { sensitive.contains($0.name.lowercased()) }
+            .compactMap(\.value)
+            .filter { !$0.isEmpty } ?? []
         if let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
            items.contains(where: {
                secrets.contains($0.value ?? "") ||

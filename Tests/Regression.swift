@@ -1095,6 +1095,69 @@ struct Regression {
             print("cleared audio error:", mpv.errorMessage ?? "none", mpv.errorDetail ?? "none")
             exit(5)
         }
+        // Round 21 (v1.7.1) audit regression tests:
+        // 1. Non-canonical IPv4 literals (shortened/hex/octal) must be classified as loopback/private
+        for sneaky in ["127.1", "0x7f.0.0.1", "0177.0.0.1", "2130706433", "169.254.43518", "10.1", "192.168.1"] {
+            precondition(SystemProxyDetector.isLocalOrPrivateHost(sneaky), "missed private literal: \(sneaky)")
+        }
+        precondition(SystemProxyDetector.isLoopback("127.1") && SystemProxyDetector.isLoopback("0177.0.0.1"))
+        precondition(!SystemProxyDetector.isLocalOrPrivateHost("8.8.8.8") && !SystemProxyDetector.isLocalOrPrivateHost("example.com"))
+        // 2. Public -> private SSRF target guard on yt-dlp extracted stream/audio/subtitle URLs
+        let ssrfStreamJSON = #"{"title":"SSRF","url":"http://127.0.0.1:8080/secret.mp4"}"#
+        let ssrfCaught: Bool = {
+            do {
+                _ = try StreamResolver.parseYtDlpJSON(data: Data(ssrfStreamJSON.utf8), sourceURL: ytURL, mpvProxy: nil)
+                return false
+            } catch { return true }
+        }()
+        precondition(ssrfCaught, "public yt-dlp JSON must reject loopback media URL")
+        let ssrfSubJSON = #"""
+        {
+          "title": "Public With Private Sub",
+          "url": "https://cdn.example.com/v.mp4",
+          "subtitles": {
+            "zh-hans": [{"ext": "vtt", "url": "http://169.254.169.254/latest/meta-data"}]
+          }
+        }
+        """#
+        let parsedSafeSub = try StreamResolver.parseYtDlpJSON(data: Data(ssrfSubJSON.utf8), sourceURL: ytURL, mpvProxy: nil)
+        precondition(parsedSafeSub.externalSubtitles.isEmpty, "private subtitle URL from public page must be dropped")
+        // 3. Proxy validation rejects control chars and accepts bracketed IPv6
+        precondition(SystemProxyDetector.mpvCompatibleHTTPProxy("http://[::1]:7890") == "http://[::1]:7890")
+        precondition(SystemProxyDetector.mpvCompatibleHTTPProxy("http://127.0.0.1:7890\r\nEvil: 1") == nil)
+        // 4. Empty sensitive query param on origin must not over-block redirects with valueless params
+        let emptySecretOrigin = URL(string: "https://cdn.example.com/v?api_key=")!
+        let redirectTarget = URL(string: "https://other.example.com/file?download")!
+        let emptySecretPolicy = OriginPolicy(emptySecretOrigin, allowSelfSigned: false, allowsPublicRedirect: true)
+        precondition(emptySecretPolicy.redirected(URLRequest(url: redirectTarget), from: emptySecretOrigin) != nil)
+        // 5. Emby imageURL omits ?api_key= (auth is sent via imageAuthHeaders)
+        let imgSrv = EmbyServer(name: "ImgTest", baseURL: "https://emby.example.com", username: "u", accessToken: "SECRET_TOK", userId: "u1", serverId: "s1")
+        if let imgURL = EmbyClient.shared.imageURL(server: imgSrv, itemId: "item1", kind: .primary) {
+            precondition(!imgURL.absoluteString.contains("SECRET_TOK") && !imgURL.absoluteString.contains("api_key"))
+        }
+        // 6. Bilibili WBI RFC 3986 encoding handles ':', '/', ';', '+', ','
+        let wbiQuery = DanmakuService.buildSignedWBIQuery(
+            ["keyword": "Re:Zero Fate/stay;Gate+1,2", "page": "1", "search_type": "media_bangumi"],
+            mixinKey: "0123456789abcdef0123456789abcdef",
+            timestamp: 1700000000
+        )
+        precondition(wbiQuery.contains("Re%3AZero%20Fate%2Fstay%3BGate%2B1%2C2") && wbiQuery.contains("&w_rid="))
+        // 7. Dandanplay JSON skips malformed/null rows instead of aborting entire import
+        let mixedDandanURL = root.appendingPathComponent("mixed_dandan.json")
+        try Data(#"{"comments":[null,42,"bad",{"p":"12.5,1,16777215","m":"valid row","cid":7}]}"#.utf8).write(to: mixedDandanURL)
+        let mixedDandan = try DanmakuService.shared.loadLocalResult(url: mixedDandanURL)
+        precondition(mixedDandan.comments.count == 1 && mixedDandan.comments[0].text == "valid row")
+        // 8. Subtitle score uses token boundaries so English "Description"/"Dutch"/"Bengali" don't spoof Chinese/English
+        let descTrack = MPVTrack(id: 1, type: "sub", title: "English Audio Description", lang: "en", codec: "srt", isSelected: false, isDefault: false, isExternal: false)
+        let dutchTrack = MPVTrack(id: 2, type: "sub", title: "Dutch", lang: "nl", codec: "srt", isSelected: false, isDefault: false, isExternal: false)
+        let bengaliTrack = MPVTrack(id: 3, type: "sub", title: "Bengali", lang: "bn", codec: "srt", isSelected: false, isDefault: false, isExternal: false)
+        let scTrack = MPVTrack(id: 4, type: "sub", title: "简中 [SC]", lang: "zh", codec: "ass", isSelected: false, isDefault: false, isExternal: false)
+        precondition(MPVController.subtitleScore(descTrack, preference: .simplifiedChinese) < 50)
+        precondition(MPVController.subtitleScore(dutchTrack, preference: .traditionalChinese) < 50)
+        precondition(MPVController.subtitleScore(bengaliTrack, preference: .english) < 50)
+        precondition(MPVController.subtitleScore(scTrack, preference: .simplifiedChinese) >= 100)
+        print("PASS v1.7.1 SSRF literals, public->private URLs, WBI RFC3986, lossy JSON, subtitle tokens & header-only artwork")
+
         mpv.shutdown()
         mpv.shutdown()
         try await Task.sleep(nanoseconds: 200_000_000)

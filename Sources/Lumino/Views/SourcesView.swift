@@ -4,6 +4,7 @@ import AppKit
 struct SourcesView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.luminoPalette) private var palette
+    @Environment(\.luminoReduceTransparency) private var reduceTransparency
 
     @State private var showAddSheet = false
     @State private var editingServer: EmbyServer?
@@ -102,6 +103,8 @@ struct SourcesView: View {
                 store.showToast("已连接服务器：\(saved.name)")
             }
             .environment(\.luminoPalette, palette)
+            .environment(\.luminoReduceTransparency, reduceTransparency)
+            .preferredColorScheme(palette.isDark ? .dark : .light)
         }
     }
 
